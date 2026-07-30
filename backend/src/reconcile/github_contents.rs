@@ -6,7 +6,7 @@
 //! path cannot silently turn a GitHub transient/rate-limit into a durable invalid
 //! trigger or an orphaned live session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,16 +17,22 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::goals::trigger_parse::PackageRef;
 use crate::package_identity::{
-    validate_canonical_path_segments, MAX_EFFECTIVE_PACKAGES, MAX_MANIFEST_REFS,
-    MAX_WORK_LABEL_NODES,
+    validate_canonical_path_segments, validate_github_repo_segment, MAX_EFFECTIVE_PACKAGES,
+    MAX_MANIFEST_REFS, MAX_WORK_LABEL_NODES,
 };
 
 const USER_AGENT_VALUE: &str = "fkst-hosted-api";
-const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(65 * 60);
+const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(65 * 60);
 const RATE_LIMIT_FALLBACK_TTL: Duration = Duration::from_secs(60);
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_CACHE_ENTRIES: usize = 4096;
+const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CACHE_ENTRY_BYTES: usize = 256 * 1024;
+const ERROR_CACHE_ENTRY_BYTES: usize = 256;
+const ANONYMOUS_REQUESTS_PER_WINDOW: usize = 60;
+const ANONYMOUS_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_ANONYMOUS_FALLBACK_BUDGET: usize =
     MAX_MANIFEST_REFS + MAX_EFFECTIVE_PACKAGES + MAX_WORK_LABEL_NODES;
 
@@ -51,7 +57,7 @@ impl RepoKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CacheBucket {
-    Anonymous,
+    PublicMetadata,
     Authenticated(RepoKey),
 }
 
@@ -80,15 +86,92 @@ impl CacheKey {
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
-    value: Result<String, ContentsError>,
+    value: Result<Arc<str>, ContentsError>,
     expires_at: Instant,
+    weight_bytes: usize,
 }
 
 /// Shared TTL cache for GitHub contents reads. It is process-local and bounded by
-/// TTL rather than durability: stale public package metadata is much safer than
-/// repeatedly consuming anonymous quota every reconcile sweep.
-#[derive(Clone, Debug, Default)]
-pub struct GitHubContentsCache(Arc<Mutex<HashMap<CacheKey, CacheEntry>>>);
+/// TTL + resident bytes rather than durability: stale public package metadata is
+/// much safer than repeatedly consuming anonymous quota every reconcile sweep,
+/// but cache admission remains capped well below the deployment memory limit.
+#[derive(Clone, Debug)]
+pub struct GitHubContentsCache(Arc<Mutex<CacheState>>);
+
+#[derive(Debug)]
+struct CacheState {
+    entries: HashMap<CacheKey, CacheEntry>,
+    total_weight_bytes: usize,
+    in_flight: HashSet<CacheKey>,
+    anonymous: AnonymousQuota,
+}
+
+#[derive(Debug)]
+struct AnonymousQuota {
+    window_start: Instant,
+    used: usize,
+    blocked_until: Option<Instant>,
+}
+
+impl Default for GitHubContentsCache {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(CacheState::new(Instant::now()))))
+    }
+}
+
+impl CacheState {
+    fn new(now: Instant) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_weight_bytes: 0,
+            in_flight: HashSet::new(),
+            anonymous: AnonymousQuota {
+                window_start: now,
+                used: 0,
+                blocked_until: None,
+            },
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let expired: Vec<CacheKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.expires_at <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            self.remove_entry(&key);
+        }
+    }
+
+    fn remove_entry(&mut self, key: &CacheKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.total_weight_bytes = self.total_weight_bytes.saturating_sub(entry.weight_bytes);
+        }
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some(key) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(key, _)| key.clone())
+        else {
+            return false;
+        };
+        self.remove_entry(&key);
+        true
+    }
+
+    fn refresh_anonymous_window(&mut self, now: Instant) {
+        if now.duration_since(self.anonymous.window_start) >= ANONYMOUS_RATE_LIMIT_WINDOW {
+            self.anonymous.window_start = now;
+            self.anonymous.used = 0;
+            self.anonymous.blocked_until = None;
+        }
+    }
+}
 
 pub fn new_github_contents_cache() -> GitHubContentsCache {
     GitHubContentsCache::default()
@@ -125,7 +208,7 @@ impl ContentsError {
                 Duration::from_secs((*retry_after_secs).max(1))
             }
             Self::AuthUnavailable | Self::Transient(_) => RATE_LIMIT_FALLBACK_TTL,
-            Self::NotFound | Self::AccessDenied | Self::InvalidBody(_) => DEFAULT_CACHE_TTL,
+            Self::NotFound | Self::AccessDenied | Self::InvalidBody(_) => NEGATIVE_CACHE_TTL,
         }
     }
 }
@@ -140,6 +223,7 @@ pub struct GitHubContentsReader<'a> {
     http: &'a reqwest::Client,
     api_base: String,
     token: Option<&'a SecretString>,
+    public_read_token: Option<&'a SecretString>,
     credential_scope: Option<RepoKey>,
     cache: Option<GitHubContentsCache>,
     cache_authenticated_reads: bool,
@@ -158,6 +242,7 @@ impl<'a> GitHubContentsReader<'a> {
             http,
             api_base: api_base.trim_end_matches('/').to_string(),
             token,
+            public_read_token: None,
             credential_scope: credential_scope.map(|(owner, repo)| RepoKey::new(owner, repo)),
             cache,
             cache_authenticated_reads: true,
@@ -176,6 +261,13 @@ impl<'a> GitHubContentsReader<'a> {
         self
     }
 
+    /// Prefer a deployment-owned read-only GitHub token for out-of-scope package
+    /// metadata before falling back to anonymous public reads.
+    pub fn with_public_read_token(mut self, token: Option<&'a SecretString>) -> Self {
+        self.public_read_token = token;
+        self
+    }
+
     pub async fn read_raw(
         &mut self,
         r: &PackageRef,
@@ -189,8 +281,10 @@ impl<'a> GitHubContentsReader<'a> {
             .as_ref()
             .is_some_and(|scope| scope.matches(&r.owner, &r.repo));
 
-        if !scoped {
-            if let Some(value) = self.get_cached(CacheBucket::Anonymous, r, path, accept) {
+        if !scoped && self.token.is_some() {
+            if let Some(value) =
+                self.get_cached_success(CacheBucket::PublicMetadata, r, path, accept)
+            {
                 return value;
             }
         }
@@ -227,7 +321,7 @@ impl<'a> GitHubContentsReader<'a> {
 
             let classified = classify_non_success_response(response, scoped).await;
             if !scoped && should_try_anonymous(status) && !classified.is_deferred() {
-                return self.read_anonymous(r, path, accept).await;
+                return self.read_public_or_anonymous(r, path, accept).await;
             }
 
             if let Some(bucket) = auth_bucket {
@@ -236,7 +330,46 @@ impl<'a> GitHubContentsReader<'a> {
             return Err(classified);
         }
 
+        self.read_public_or_anonymous(r, path, accept).await
+    }
+
+    async fn read_public_or_anonymous(
+        &mut self,
+        r: &PackageRef,
+        path: &str,
+        accept: &'static str,
+    ) -> Result<String, ContentsError> {
+        if let Some(public_read_token) = self.public_read_token {
+            return self
+                .read_public_metadata(r, path, accept, public_read_token)
+                .await;
+        }
         self.read_anonymous(r, path, accept).await
+    }
+
+    async fn read_public_metadata(
+        &mut self,
+        r: &PackageRef,
+        path: &str,
+        accept: &'static str,
+        token: &SecretString,
+    ) -> Result<String, ContentsError> {
+        if let Some(value) = self.get_cached(CacheBucket::PublicMetadata, r, path, accept) {
+            return value;
+        }
+        let _fetch_guard = self.begin_cached_fetch(CacheBucket::PublicMetadata, r, path, accept)?;
+
+        let response = self
+            .send_contents_request(r, path, accept, Some(token))
+            .await?;
+        let status = response.status();
+        let result = if status.is_success() {
+            response_body(response).await
+        } else {
+            Err(classify_non_success_response(response, true).await)
+        };
+        self.put_cached(CacheBucket::PublicMetadata, r, path, accept, result.clone());
+        result
     }
 
     async fn read_anonymous(
@@ -245,7 +378,7 @@ impl<'a> GitHubContentsReader<'a> {
         path: &str,
         accept: &'static str,
     ) -> Result<String, ContentsError> {
-        if let Some(value) = self.get_cached(CacheBucket::Anonymous, r, path, accept) {
+        if let Some(value) = self.get_cached(CacheBucket::PublicMetadata, r, path, accept) {
             return value;
         }
         if self.anonymous_fallback_budget == 0 {
@@ -253,6 +386,8 @@ impl<'a> GitHubContentsReader<'a> {
                 "anonymous contents fallback budget exhausted for this reconcile pass".to_string(),
             ));
         }
+        let _fetch_guard = self.begin_cached_fetch(CacheBucket::PublicMetadata, r, path, accept)?;
+        self.reserve_anonymous_slot()?;
         self.anonymous_fallback_budget -= 1;
 
         let response = self.send_contents_request(r, path, accept, None).await?;
@@ -263,7 +398,8 @@ impl<'a> GitHubContentsReader<'a> {
         } else {
             Err(classify_non_success_response(response, false).await)
         };
-        self.put_cached(CacheBucket::Anonymous, r, path, accept, result.clone());
+        self.note_anonymous_result(&result);
+        self.put_cached(CacheBucket::PublicMetadata, r, path, accept, result.clone());
         result
     }
 
@@ -284,10 +420,23 @@ impl<'a> GitHubContentsReader<'a> {
         if let Some(token) = token {
             request = request.bearer_auth(token.expose_secret());
         }
-        request
-            .send()
-            .await
-            .map_err(|err| ContentsError::Transient(err.to_string()))
+        request.send().await.map_err(|err| {
+            tracing::warn!(error = %err, "github contents request transport error");
+            ContentsError::Transient("transport error".to_string())
+        })
+    }
+
+    fn get_cached_success(
+        &self,
+        bucket: CacheBucket,
+        r: &PackageRef,
+        path: &str,
+        accept: &str,
+    ) -> Option<Result<String, ContentsError>> {
+        match self.get_cached(bucket, r, path, accept)? {
+            Ok(body) => Some(Ok(body)),
+            Err(_) => None,
+        }
     }
 
     fn get_cached(
@@ -301,10 +450,12 @@ impl<'a> GitHubContentsReader<'a> {
         let key = CacheKey::new(bucket, r, path, accept);
         let now = Instant::now();
         let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        match guard.get(&key) {
-            Some(entry) if entry.expires_at > now => Some(entry.value.clone()),
+        match guard.entries.get(&key) {
+            Some(entry) if entry.expires_at > now => {
+                Some(entry.value.clone().map(|body| body.as_ref().to_string()))
+            }
             Some(_) => {
-                guard.remove(&key);
+                guard.remove_entry(&key);
                 None
             }
             None => None,
@@ -322,34 +473,124 @@ impl<'a> GitHubContentsReader<'a> {
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
+        let Some(weight_bytes) = cached_value_weight(&value) else {
+            return;
+        };
         let ttl = value
             .as_ref()
             .err()
             .map(ContentsError::cache_ttl)
-            .unwrap_or(DEFAULT_CACHE_TTL);
+            .unwrap_or(SUCCESS_CACHE_TTL);
         let key = CacheKey::new(bucket, r, path, accept);
+        let value = value.map(Arc::<str>::from);
         let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
         let now = Instant::now();
-        guard.retain(|_, entry| entry.expires_at > now);
-        if guard.len() >= MAX_CACHE_ENTRIES {
-            let overflow = guard.len() + 1 - MAX_CACHE_ENTRIES;
-            let mut oldest: Vec<_> = guard
-                .iter()
-                .map(|(key, entry)| (key.clone(), entry.expires_at))
-                .collect();
-            oldest.sort_by_key(|(_, expires_at)| *expires_at);
-            for (key, _) in oldest.into_iter().take(overflow) {
-                guard.remove(&key);
-            }
-        }
-        guard.insert(
+        guard.prune_expired(now);
+        guard.remove_entry(&key);
+        while (guard.entries.len() >= MAX_CACHE_ENTRIES
+            || guard.total_weight_bytes.saturating_add(weight_bytes) > MAX_CACHE_BYTES)
+            && guard.evict_oldest()
+        {}
+        guard.total_weight_bytes = guard.total_weight_bytes.saturating_add(weight_bytes);
+        guard.entries.insert(
             key,
             CacheEntry {
                 value,
                 expires_at: now + ttl,
+                weight_bytes,
             },
         );
     }
+
+    fn begin_cached_fetch(
+        &self,
+        bucket: CacheBucket,
+        r: &PackageRef,
+        path: &str,
+        accept: &str,
+    ) -> Result<CacheFetchGuard, ContentsError> {
+        let Some(cache) = self.cache.clone() else {
+            return Ok(CacheFetchGuard::default());
+        };
+        let key = CacheKey::new(bucket, r, path, accept);
+        let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !guard.in_flight.insert(key.clone()) {
+            return Err(ContentsError::Transient(
+                "github contents request already in flight".to_string(),
+            ));
+        }
+        drop(guard);
+        Ok(CacheFetchGuard {
+            cache: Some(cache),
+            key: Some(key),
+        })
+    }
+
+    fn reserve_anonymous_slot(&self) -> Result<(), ContentsError> {
+        let Some(cache) = self.cache.as_ref() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.refresh_anonymous_window(now);
+        if let Some(blocked_until) = guard.anonymous.blocked_until {
+            if blocked_until > now {
+                return Err(ContentsError::RateLimited {
+                    retry_after_secs: seconds_until(now, blocked_until),
+                });
+            }
+            guard.anonymous.blocked_until = None;
+        }
+        if guard.anonymous.used >= ANONYMOUS_REQUESTS_PER_WINDOW {
+            let blocked_until = guard.anonymous.window_start + ANONYMOUS_RATE_LIMIT_WINDOW;
+            guard.anonymous.blocked_until = Some(blocked_until);
+            return Err(ContentsError::RateLimited {
+                retry_after_secs: seconds_until(now, blocked_until),
+            });
+        }
+        guard.anonymous.used += 1;
+        Ok(())
+    }
+
+    fn note_anonymous_result(&self, result: &Result<String, ContentsError>) {
+        let Err(ContentsError::RateLimited { retry_after_secs }) = result else {
+            return;
+        };
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.anonymous.blocked_until = Some(now + Duration::from_secs((*retry_after_secs).max(1)));
+    }
+}
+
+#[derive(Default)]
+struct CacheFetchGuard {
+    cache: Option<GitHubContentsCache>,
+    key: Option<CacheKey>,
+}
+
+impl Drop for CacheFetchGuard {
+    fn drop(&mut self) {
+        let (Some(cache), Some(key)) = (self.cache.as_ref(), self.key.as_ref()) else {
+            return;
+        };
+        let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.in_flight.remove(key);
+    }
+}
+
+fn cached_value_weight(value: &Result<String, ContentsError>) -> Option<usize> {
+    match value {
+        Ok(body) if body.len() <= MAX_CACHE_ENTRY_BYTES => Some(body.len()),
+        Ok(_) => None,
+        Err(error) => Some(ERROR_CACHE_ENTRY_BYTES.saturating_add(error.to_string().len())),
+    }
+}
+
+fn seconds_until(now: Instant, until: Instant) -> u64 {
+    until.saturating_duration_since(now).as_secs().max(1)
 }
 
 pub fn raw_accept_header() -> &'static str {
@@ -468,6 +709,12 @@ fn validate_contents_path(path: &str) -> Result<(), ContentsError> {
 }
 
 fn contents_url(api_base: &str, r: &PackageRef, path: &str) -> Result<Url, ContentsError> {
+    validate_github_repo_segment(&r.owner).map_err(|reason| {
+        ContentsError::InvalidBody(format!("unsafe contents owner segment: {reason}"))
+    })?;
+    validate_github_repo_segment(&r.repo).map_err(|reason| {
+        ContentsError::InvalidBody(format!("unsafe contents repo segment: {reason}"))
+    })?;
     validate_contents_path(path)?;
 
     let mut url = Url::parse(&format!("{}/", api_base.trim_end_matches('/')))
@@ -697,6 +944,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_read_token_preempts_anonymous_fallback() {
+        let server = MockServer::start().await;
+        let cache = new_github_contents_cache();
+        let r = pkg("acme", "public-pkgs", "main", "packages/a/fkst.toml");
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", "main"))
+            .and(header("authorization", "Bearer ghs_contents_secret"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", "main"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("body"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(|request: &Request| !request.headers.contains_key(AUTHORIZATION.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_string("should-not-read"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let token = tok();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut reader = GitHubContentsReader::new(
+            &client,
+            &server.uri(),
+            Some(&token),
+            Some(("acme", "site")),
+            Some(cache),
+        )
+        .with_public_read_token(Some(&public));
+
+        assert_eq!(
+            reader
+                .read_raw(&r, &r.path, raw_accept_header())
+                .await
+                .unwrap(),
+            "body"
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_negative_cache_does_not_mask_authenticated_success() {
+        let server = MockServer::start().await;
+        let cache = new_github_contents_cache();
+        let r = pkg("acme", "public-pkgs", "main", "packages/a/fkst.toml");
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", "main"))
+            .and(|request: &Request| !request.headers.contains_key(AUTHORIZATION.as_str()))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", "main"))
+            .and(header("authorization", "Bearer ghs_contents_secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("auth-body"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let mut anonymous =
+            GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache.clone()));
+        assert_eq!(
+            anonymous
+                .read_raw(&r, &r.path, raw_accept_header())
+                .await
+                .expect_err("anonymous miss is cached"),
+            ContentsError::NotFound
+        );
+
+        let token = tok();
+        let mut authenticated = GitHubContentsReader::new(
+            &client,
+            &server.uri(),
+            Some(&token),
+            Some(("other", "repo")),
+            Some(cache),
+        );
+        assert_eq!(
+            authenticated
+                .read_raw(&r, &r.path, raw_accept_header())
+                .await
+                .unwrap(),
+            "auth-body"
+        );
+    }
+
+    #[tokio::test]
     async fn shared_cache_prevents_repeated_anonymous_fallback_across_sweeps() {
         let server = MockServer::start().await;
         let cache = new_github_contents_cache();
@@ -740,6 +1097,142 @@ mod tests {
                 "body"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn anonymous_gate_preserves_progress_across_rate_windows() {
+        let server = MockServer::start().await;
+        let cache = new_github_contents_cache();
+        Mock::given(method("GET"))
+            .and(query_param("ref", "main"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("body"))
+            .expect(ANONYMOUS_REQUESTS_PER_WINDOW as u64 + 1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        for i in 0..ANONYMOUS_REQUESTS_PER_WINDOW {
+            let r = pkg(
+                "acme",
+                "public-pkgs",
+                "main",
+                &format!("packages/workflow-{i}/fkst.toml"),
+            );
+            let mut reader =
+                GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache.clone()));
+            assert_eq!(
+                reader
+                    .read_raw(&r, &r.path, raw_accept_header())
+                    .await
+                    .unwrap(),
+                "body"
+            );
+        }
+
+        let blocked = pkg(
+            "acme",
+            "public-pkgs",
+            "main",
+            "packages/rate-window-blocked/fkst.toml",
+        );
+        let mut reader =
+            GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache.clone()));
+        let err = reader
+            .read_raw(&blocked, &blocked.path, raw_accept_header())
+            .await
+            .expect_err("anonymous quota is process-wide");
+        assert!(matches!(err, ContentsError::RateLimited { .. }));
+
+        {
+            let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+            guard.anonymous.window_start = Instant::now() - ANONYMOUS_RATE_LIMIT_WINDOW;
+            guard.anonymous.blocked_until = None;
+        }
+
+        let mut reader =
+            GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache.clone()));
+        assert_eq!(
+            reader
+                .read_raw(&blocked, &blocked.path, raw_accept_header())
+                .await
+                .unwrap(),
+            "body"
+        );
+
+        let first = pkg(
+            "acme",
+            "public-pkgs",
+            "main",
+            "packages/workflow-0/fkst.toml",
+        );
+        let mut reader = GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache));
+        assert_eq!(
+            reader
+                .read_raw(&first, &first.path, raw_accept_header())
+                .await
+                .unwrap(),
+            "body",
+            "success cache keeps earlier-window progress instead of refetching it"
+        );
+    }
+
+    #[test]
+    fn cache_admission_is_bounded_by_resident_bytes() {
+        let cache = new_github_contents_cache();
+        let client = reqwest::Client::new();
+        let reader = GitHubContentsReader::new(
+            &client,
+            "https://api.github.test",
+            None,
+            None,
+            Some(cache.clone()),
+        );
+        let payload = "x".repeat(MAX_CACHE_ENTRY_BYTES);
+        let entries = (MAX_CACHE_BYTES / MAX_CACHE_ENTRY_BYTES) + 8;
+        for i in 0..entries {
+            let r = pkg(
+                "acme",
+                "public-pkgs",
+                "main",
+                &format!("packages/cache-{i}/fkst.toml"),
+            );
+            reader.put_cached(
+                CacheBucket::PublicMetadata,
+                &r,
+                &r.path,
+                raw_accept_header(),
+                Ok(payload.clone()),
+            );
+        }
+
+        let oversized = pkg("acme", "public-pkgs", "main", "packages/huge/fkst.toml");
+        reader.put_cached(
+            CacheBucket::PublicMetadata,
+            &oversized,
+            &oversized.path,
+            raw_accept_header(),
+            Ok("x".repeat(MAX_CACHE_ENTRY_BYTES + 1)),
+        );
+
+        let guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            guard.total_weight_bytes <= MAX_CACHE_BYTES,
+            "cache bytes {} exceed cap {MAX_CACHE_BYTES}",
+            guard.total_weight_bytes
+        );
+        assert!(
+            guard.entries.len() < entries,
+            "byte cap should evict old entries before the entry-count cap"
+        );
+        assert!(
+            !guard.entries.contains_key(&CacheKey::new(
+                CacheBucket::PublicMetadata,
+                &oversized,
+                &oversized.path,
+                raw_accept_header(),
+            )),
+            "oversized success bodies are returned to callers but not admitted"
+        );
     }
 
     #[tokio::test]
@@ -925,6 +1418,32 @@ mod tests {
             )
             .await
             .expect_err("unsafe paths fail closed");
+        assert!(matches!(err, ContentsError::InvalidBody(_)));
+    }
+
+    #[tokio::test]
+    async fn dot_only_repo_segment_is_rejected_before_http() {
+        let server = MockServer::start().await;
+        let r = pkg("..", "site", "main", "packages/a/fkst.toml");
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("should-not-read"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let token = tok();
+        let mut reader = GitHubContentsReader::new(
+            &client,
+            &server.uri(),
+            Some(&token),
+            Some(("..", "site")),
+            None,
+        );
+        let err = reader
+            .read_raw(&r, &r.path, raw_accept_header())
+            .await
+            .expect_err("dot-only owner fails closed");
         assert!(matches!(err, ContentsError::InvalidBody(_)));
     }
 

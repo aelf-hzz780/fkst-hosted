@@ -1495,6 +1495,11 @@ data:
   # below). Default: ChronoAIProject/fkst-hosted@packages:manifests/default-workflows.json
   # Set blank to disable the manifest-driven seed body (falls back to FKST_SEED_PACKAGES).
   # FKST_DEFAULT_MANIFEST: <owner>/<repo>@<ref>:manifests/<name>.json
+  # Public package metadata credential (§14.7): optional, but recommended for
+  # production deployments that load package repos outside the installed GitHub
+  # App scope. Use a public-repository-only token; never use one with private
+  # repository access. If unset, the backend uses bounded anonymous fallback.
+  # FKST_GITHUB_PUBLIC_READ_TOKEN is delivered through the Secret, not this ConfigMap.
   # Auto-seed a trigger on a NEW App install. DEFAULT IS NOW "true": a successful
   # install auto-creates one ### Manifest trigger (FKST_DEFAULT_MANIFEST, driven by
   # the packages' auto-detected work labels). Set "false" to disable.
@@ -1547,6 +1552,11 @@ kubectl -n chronoai-fkst create secret generic fkst-control-plane-secret \
   --from-literal=FKST_GITHUB_OAUTH_CLIENT_SECRET='<your App client secret>' \
   --from-literal=FKST_ENV_STORE_ENCRYPTION_KEY='<standard-base64 32-byte key>'
 ```
+
+> **Optional — public package metadata:** for production-like package-graph
+> testing, add `FKST_GITHUB_PUBLIC_READ_TOKEN` to the Secret with a
+> public-repository-only token. Omit it locally when bounded anonymous fallback
+> is acceptable.
 
 > **Optional — broader visibility (§14.3.1):** if you registered the classic
 > OAuth App, add

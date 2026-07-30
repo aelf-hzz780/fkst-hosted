@@ -3,7 +3,7 @@
 //! Several envy passes over the same snapshot of variables, one per prefix: the
 //! `FKST_HOSTED_*` HTTP/server settings, the `FKST_POD_*` pod-dispatch settings,
 //! the `FKST_LLM_*` static LLM-provider settings, and the bare `FKST_*`
-//! (`FKST_GITHUB_API_BASE_URL`).
+//! (`FKST_GITHUB_API_BASE_URL`, `FKST_GITHUB_PUBLIC_READ_TOKEN`).
 //!
 //! The control plane is API-only and datastore-free: there is no in-process
 //! session execution, no worker fleet, no journaling, and no MongoDB, so none of
@@ -26,10 +26,10 @@ use crate::storage::ChronoStorageConfig;
 /// Prefix shared by every HTTP/server configuration environment variable.
 const ENV_PREFIX: &str = "FKST_HOSTED_";
 
-/// Prefix for the bare `FKST_*` settings (currently only
-/// `FKST_GITHUB_API_BASE_URL`); the envy pass reads them with the `FKST_`
-/// prefix and ignores the more specific `FKST_HOSTED_`/`FKST_POD_`/`FKST_LLM_`
-/// variables (envy drops fields it does not recognize).
+/// Prefix for the bare `FKST_*` settings (currently GitHub REST settings); the
+/// envy pass reads them with the `FKST_` prefix and ignores the more specific
+/// `FKST_HOSTED_`/`FKST_POD_`/`FKST_LLM_` variables (envy drops fields it does
+/// not recognize).
 const WEBHOOK_ENV_PREFIX: &str = "FKST_";
 
 /// Prefix for the pod-dispatch settings (`FKST_POD_*`). kube-client is the sole
@@ -145,8 +145,8 @@ struct HttpVars {
     vault_entries_per_scope_cap: usize,
 }
 
-/// Bare `FKST_*` settings (currently only `FKST_GITHUB_API_BASE_URL`); envy
-/// pass with the `FKST_` prefix.
+/// Bare `FKST_*` settings for GitHub REST integration; envy pass with the
+/// `FKST_` prefix.
 #[derive(Debug, Deserialize)]
 struct WebhookVars {
     /// Base URL the per-user-store GitHub-token identity check calls
@@ -154,6 +154,12 @@ struct WebhookVars {
     /// `https://api.github.com`; non-blank (tests point it at a mock server).
     #[serde(default = "defaults::github_api_base_url")]
     github_api_base_url: String,
+    /// Optional read-only GitHub credential used only for out-of-scope package
+    /// metadata reads. Env: `FKST_GITHUB_PUBLIC_READ_TOKEN`. Leave unset to use
+    /// bounded anonymous fallback. Must be a public-repo-only credential; never
+    /// use a token with private repository access.
+    #[serde(default)]
+    github_public_read_token: Option<String>,
 }
 
 /// `FKST_POD_*`-prefixed variables (pod-per-session dispatch, milestone #9).
@@ -407,6 +413,10 @@ pub struct Config {
     /// `id` (never a client-supplied value) keys the user's `fkst-user-<id>`
     /// objects. Env: `FKST_GITHUB_API_BASE_URL`. Default `https://api.github.com`.
     pub github_api_base_url: String,
+    /// Optional read-only GitHub credential for public package metadata reads
+    /// outside the current GitHub App installation/user-token scope. Env:
+    /// `FKST_GITHUB_PUBLIC_READ_TOKEN`. Held as a secret and never logged.
+    pub github_public_read_token: Option<SecretString>,
     /// Deployment-wide GitHub-identity access policy (`FKST_ACCESS_ALLOWED_USERS`
     /// and `FKST_GLOBAL_ADMINS`, comma-separated logins and/or numeric ids).
     /// Unset access list = open; a set list admits listed identities, while global
@@ -467,6 +477,7 @@ impl Default for Config {
             log_level: defaults::log_level(),
             request_timeout_secs: defaults::request_timeout_secs(),
             github_api_base_url: defaults::github_api_base_url(),
+            github_public_read_token: None,
             access: crate::access_policy::AccessPolicy::default(),
             delivery_grants: crate::delivery_grants::DeliveryGrantPolicy::default(),
             vault_value_byte_cap: defaults::vault_value_byte_cap(),
@@ -516,6 +527,11 @@ impl Config {
                 "FKST_GITHUB_API_BASE_URL must not be blank".to_string(),
             ));
         }
+        let github_public_read_token = webhook
+            .github_public_read_token
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(SecretString::from);
 
         // Vault cap validation (fail-closed): the vault is always-on, so a zero
         // cap is a startup error.
@@ -748,6 +764,7 @@ impl Config {
             vault_entries_per_scope_cap: http.vault_entries_per_scope_cap,
             llm_api_key: SecretString::from(llm_api_key.unwrap_or_default()),
             github_api_base_url: webhook.github_api_base_url.trim().to_string(),
+            github_public_read_token,
             access,
             delivery_grants,
             pod,
@@ -1299,6 +1316,30 @@ mod tests {
             .expect_err("blank base must fail");
         assert!(matches!(err, AppError::Config(_)));
         assert!(err.to_string().contains("FKST_GITHUB_API_BASE_URL"));
+    }
+
+    #[test]
+    fn github_public_read_token_defaults_blank_and_overrides() {
+        let default = Config::from_vars(vars(&[])).expect("defaults");
+        assert!(default.github_public_read_token.is_none());
+
+        let blank = Config::from_vars(vars(&[("FKST_GITHUB_PUBLIC_READ_TOKEN", "   ")]))
+            .expect("blank optional token is unset");
+        assert!(blank.github_public_read_token.is_none());
+
+        let configured = Config::from_vars(vars(&[(
+            "FKST_GITHUB_PUBLIC_READ_TOKEN",
+            "github-public-read-token",
+        )]))
+        .expect("token override");
+        assert_eq!(
+            configured
+                .github_public_read_token
+                .as_ref()
+                .expect("token")
+                .expose_secret(),
+            "github-public-read-token"
+        );
     }
 
     // ---- vault configuration tests --------------------------------------------

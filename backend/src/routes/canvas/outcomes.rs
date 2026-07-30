@@ -32,7 +32,7 @@ use crate::github_app::GithubAppError;
 use crate::github_identity::GithubUser;
 use crate::routes::canvas::parse_trigger_registration;
 use crate::routes::canvas::sessions::{devloop_prs, resolve_visible_repo, validate_repo_segment};
-use crate::routes::canvas::work_projection::work_issues_by_session;
+use crate::routes::canvas::work_projection::{work_issues_by_session, WorkMetadataReads};
 use crate::routes::dashboard::{bearer_token, DashboardGithub};
 use crate::state::AppState;
 
@@ -181,7 +181,10 @@ pub(super) async fn session_outcomes(
                 &name,
                 std::slice::from_mut(&mut reg),
                 state.config.reconcile.work_label_namespace.as_deref(),
-                state.contents_cache.clone(),
+                WorkMetadataReads {
+                    contents_cache: state.contents_cache.clone(),
+                    public_read_token: state.config.github_public_read_token.as_ref(),
+                },
             )
             .await?;
             let work = projected

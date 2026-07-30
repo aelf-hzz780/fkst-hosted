@@ -418,6 +418,19 @@ fn package_ref_zero_slashes_before_at_is_422() {
 }
 
 #[test]
+fn package_ref_dot_only_owner_or_repo_is_422() {
+    for raw in ["./repo@dev:path", "../repo@dev:path", "owner/.@dev:path"] {
+        let msg = err_message(&body_with_package(raw));
+        assert!(msg.contains("Packages"), "must name the section: {msg}");
+        assert!(msg.contains(raw), "must echo the value: {msg}");
+        assert!(
+            msg.contains("`.`") || msg.contains(".."),
+            "must flag the dot-segment rule: {msg}"
+        );
+    }
+}
+
+#[test]
 fn package_ref_dotdot_in_ref_is_422_naming_the_value() {
     let msg = err_message(&body_with_package("o/r@foo/../bar:path"));
     assert!(msg.contains("Packages"), "must name the section: {msg}");

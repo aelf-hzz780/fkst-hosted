@@ -249,6 +249,7 @@ async fn main() -> ExitCode {
     let log_registry = fkst_control_plane::log_access::LogAccessRegistry::new();
     let disposable_environments =
         fkst_control_plane::disposable_environment::DisposableEnvironmentRegistry::new();
+    let contents_cache = fkst_control_plane::reconcile::new_github_contents_cache();
 
     // The chrono-storage client the log-download endpoint mints presigned GET URLs
     // with. Built from the already-parsed + validated `config.storage` (None when
@@ -288,11 +289,14 @@ async fn main() -> ExitCode {
                 spawn_reconciler(
                     &config,
                     github_app.clone(),
-                    log_registry.clone(),
-                    backend,
-                    recovery.clone(),
-                    initialized_env_store.clone(),
-                    disposable_environments.clone(),
+                    ReconcilerRuntimeDeps {
+                        log_registry: log_registry.clone(),
+                        backend,
+                        recovery: recovery.clone(),
+                        initialized_env_store: initialized_env_store.clone(),
+                        disposable_environments: disposable_environments.clone(),
+                        contents_cache: contents_cache.clone(),
+                    },
                 )
                 .await
             }
@@ -327,7 +331,7 @@ async fn main() -> ExitCode {
         storage,
         log_registry,
         log_bundle_cache: fkst_control_plane::log_bundle_cache::LogBundleCache::new(),
-        contents_cache: fkst_control_plane::reconcile::new_github_contents_cache(),
+        contents_cache,
         disposable_environments,
         // Filled by `build_router` with the router it returns, so chat tools can
         // dispatch through it (see `AppState::self_router`).
@@ -509,17 +513,30 @@ async fn build_osb_backend(
 /// session backend is passed in (built once, un-gated). Every failure is a WARN,
 /// never fatal: a misconfigured/unreachable reconciler must not stop the API server
 /// (Model A stays fully functional).
-async fn spawn_reconciler(
-    config: &Config,
-    github_app: Option<fkst_control_plane::github_app::GithubAppTokens>,
+struct ReconcilerRuntimeDeps {
     log_registry: fkst_control_plane::log_access::LogAccessRegistry,
     backend: Arc<dyn fkst_control_plane::session_backend::SessionBackend>,
     recovery: RecoveryMonitor,
-    initialized_env_store: Option<
-        Arc<dyn fkst_control_plane::environment_profile::EnvironmentProfileStore>,
-    >,
-    disposable_environments: fkst_control_plane::disposable_environment::DisposableEnvironmentRegistry,
+    initialized_env_store:
+        Option<Arc<dyn fkst_control_plane::environment_profile::EnvironmentProfileStore>>,
+    disposable_environments:
+        fkst_control_plane::disposable_environment::DisposableEnvironmentRegistry,
+    contents_cache: fkst_control_plane::reconcile::GitHubContentsCache,
+}
+
+async fn spawn_reconciler(
+    config: &Config,
+    github_app: Option<fkst_control_plane::github_app::GithubAppTokens>,
+    deps: ReconcilerRuntimeDeps,
 ) -> Option<ReconcileDispatcher> {
+    let ReconcilerRuntimeDeps {
+        log_registry,
+        backend,
+        recovery,
+        initialized_env_store,
+        disposable_environments,
+        contents_cache,
+    } = deps;
     let Some(github) = github_app else {
         tracing::warn!("pod dispatch on but github app not configured; reconciler not started");
         return None;
@@ -576,6 +593,7 @@ async fn spawn_reconciler(
         config: config.clone(),
         log_registry,
         disposable_environments,
+        contents_cache,
         routing: None,
     };
     let dispatcher = ReconcileDispatcher::new();
@@ -661,6 +679,7 @@ struct ReconcileWorkerFactory {
     log_registry: fkst_control_plane::log_access::LogAccessRegistry,
     disposable_environments:
         fkst_control_plane::disposable_environment::DisposableEnvironmentRegistry,
+    contents_cache: fkst_control_plane::reconcile::GitHubContentsCache,
     routing: Option<fkst_control_plane::leader_routing::LeaderServiceRouter>,
 }
 
@@ -675,7 +694,7 @@ impl ReconcileWorkerFactory {
             config: self.config.clone(),
             active_repos: fkst_control_plane::reconcile::new_active_repos(),
             ensured_templates: fkst_control_plane::reconcile::new_ensured_templates(),
-            contents_cache: fkst_control_plane::reconcile::new_github_contents_cache(),
+            contents_cache: self.contents_cache.clone(),
             log_registry: self.log_registry.clone(),
             disposable_environments: self.disposable_environments.clone(),
         }

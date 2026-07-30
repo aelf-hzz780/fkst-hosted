@@ -442,6 +442,31 @@ async fn effective_package_limit_demotes_after_dedupe() {
 }
 
 #[tokio::test]
+async fn duplicate_manifest_fanout_is_capped_after_dedupe() {
+    let server = MockServer::start().await;
+    let package_refs: Vec<String> = (0..64)
+        .map(|i| format!("acme/pkgs@main:packages/workflow-{i}"))
+        .collect();
+    let package_ref_slices: Vec<&str> = package_refs.iter().map(String::as_str).collect();
+    let manifests: Vec<PackageRef> = (0..5)
+        .map(|i| pkg("acme", "manifests", "main", &format!("m{i}.json")))
+        .collect();
+    for manifest in &manifests {
+        mount_manifest_json(&server, manifest, manifest_body(1, &package_ref_slices)).await;
+    }
+
+    let regs = vec![reg("s1", 10, vec![], manifests)];
+    let out = resolve(&server, &regs).await;
+
+    assert!(out.demotions.is_empty(), "{:?}", out.demotions);
+    assert_eq!(
+        out.by_session.get("s1").map(Vec::len),
+        Some(64),
+        "raw manifest fan-out is allowed to exceed {MAX_EFFECTIVE_PACKAGES} when full-ref dedupe keeps the effective set under the cap"
+    );
+}
+
+#[tokio::test]
 async fn dedupe_folds_owner_and_repo_case_but_preserves_first_occurrence() {
     let server = MockServer::start().await;
     let manifest = pkg("acme", "manifests", "main", "case.json");

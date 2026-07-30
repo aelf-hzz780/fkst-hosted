@@ -65,11 +65,15 @@ The provider exposes three logical records:
 | `fkst-opensandbox-tenant` | `chronoai-fkst/opensandbox-fkst-api-key` and `opensandbox-system/opensandbox-api-key` | `opensandbox-fkst-api-key` |
 | `fkst-ingress-tls` | `chronoai-fkst/fkst-ingress-tls` | `tls.crt`, `tls.key` |
 
-Optional broader-OAuth and log-storage deployments put
-`FKST_GITHUB_BROADER_OAUTH_CLIENT_SECRET` and `FKST_NYXID_CLIENT_SECRET` in the
-control-plane record. Their non-secret client IDs, endpoints, and bucket names
-belong in the environment ConfigMap patch. ExternalSecret status and Secret key
-names are safe to inspect; Secret values are not.
+Production deployments that load package metadata from public repositories
+outside the installed GitHub App scope should put a public-repository-only
+`FKST_GITHUB_PUBLIC_READ_TOKEN` in the control-plane record so reconciliation
+does not depend on GitHub's anonymous per-IP quota. Optional broader-OAuth and
+log-storage deployments put `FKST_GITHUB_BROADER_OAUTH_CLIENT_SECRET` and
+`FKST_NYXID_CLIENT_SECRET` in the same record. Their non-secret client IDs,
+endpoints, and bucket names belong in the environment ConfigMap patch.
+ExternalSecret status and Secret key names are safe to inspect; Secret values
+are not.
 
 `FKST_ENV_STORE_NAMESPACE` selects the namespace-independent profile store. It
 persists each profile as one AES-256-GCM encrypted Secret whose data keys are
@@ -112,6 +116,12 @@ kubectl --context kind-opensandbox-local --namespace fkst-recovery-source \
   --from-literal=FKST_GITHUB_APP_WEBHOOK_SECRET='<local value>' \
   --from-literal=FKST_GITHUB_OAUTH_CLIENT_SECRET='<local value>' \
   --from-literal=FKST_ENV_STORE_ENCRYPTION_KEY='<standard-base64 32-byte key>'
+
+# Optional for production-like package-graph testing:
+# kubectl --context kind-opensandbox-local --namespace fkst-recovery-source \
+#   patch secret fkst-control-plane \
+#   --type merge \
+#   -p '{"stringData":{"FKST_GITHUB_PUBLIC_READ_TOKEN":"<public-repo-only token>"}}'
 
 kubectl --context kind-opensandbox-local --namespace fkst-recovery-source \
   create secret generic fkst-opensandbox-tenant \

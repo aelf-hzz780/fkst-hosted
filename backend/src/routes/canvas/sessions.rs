@@ -39,7 +39,7 @@ use crate::reconcile::{
 use crate::routes::canvas::github::RepoPull;
 use crate::routes::canvas::parse_trigger_registration;
 use crate::routes::canvas::types::{render_package_ref, IssueDetail};
-use crate::routes::canvas::work_projection::work_issues_by_session;
+use crate::routes::canvas::work_projection::{work_issues_by_session, WorkMetadataReads};
 use crate::routes::dashboard::{bearer_token, status_labels, DashboardGithub, IssueWithMeta};
 use crate::state::AppState;
 
@@ -572,7 +572,10 @@ pub(super) async fn repo_sessions(
         &name,
         &mut registrations,
         state.config.reconcile.work_label_namespace.as_deref(),
-        state.contents_cache.clone(),
+        WorkMetadataReads {
+            contents_cache: state.contents_cache.clone(),
+            public_read_token: state.config.github_public_read_token.as_ref(),
+        },
     )
     .await?;
     let mut registrations_by_issue: HashMap<_, _> = registrations

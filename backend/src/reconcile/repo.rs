@@ -312,7 +312,8 @@ pub async fn reconcile_repo(
             Some(&token),
             Some((&repo.owner, &repo.name)),
             Some(ctx.contents_cache.clone()),
-        ),
+        )
+        .with_public_read_token(ctx.config.github_public_read_token.as_ref()),
         &regs,
     )
     .await;
@@ -361,7 +362,8 @@ pub async fn reconcile_repo(
             Some(&token),
             Some((&repo.owner, &repo.name)),
             Some(ctx.contents_cache.clone()),
-        ),
+        )
+        .with_public_read_token(ctx.config.github_public_read_token.as_ref()),
         &regs,
     )
     .await;

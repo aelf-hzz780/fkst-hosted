@@ -326,6 +326,7 @@ pub(super) async fn create_work_item(
         Some((&owner, &name)),
         Some(state.contents_cache.clone()),
     )
+    .with_public_read_token(state.config.github_public_read_token.as_ref())
     .with_authenticated_read_cache(false);
     let effective =
         resolve_effective_packages(&mut contents_reader, std::slice::from_ref(&reg)).await;

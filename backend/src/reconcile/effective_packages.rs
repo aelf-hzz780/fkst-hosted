@@ -207,12 +207,6 @@ async fn expand_one(
                 return Err(ExpandFailure::Demote(detail));
             }
         }
-        if effective.len() > MAX_EFFECTIVE_PACKAGES {
-            return Err(ExpandFailure::Demote(format!(
-                "effective package set has {} entries before dedupe, exceeding the maximum of {MAX_EFFECTIVE_PACKAGES}",
-                effective.len()
-            )));
-        }
     }
 
     // Dedup by full reference identity, keeping the FIRST occurrence so an explicit

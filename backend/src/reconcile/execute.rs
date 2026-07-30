@@ -261,7 +261,8 @@ async fn spawn_session(
         Some(&reach_token),
         Some((&reg.repo.owner, &reg.repo.name)),
         Some(ctx.contents_cache.clone()),
-    );
+    )
+    .with_public_read_token(ctx.config.github_public_read_token.as_ref());
     if let Err(error) =
         reachability::check_reachable(&reg.effective_packages, &mut contents_reader).await
     {

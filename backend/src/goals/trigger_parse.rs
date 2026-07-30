@@ -71,15 +71,6 @@ const MAX_WORK_LABEL_LEN: usize = 50;
 /// can self-correct without leaving the issue.
 pub(crate) const PACKAGE_REF_FORM: &str = "owner/repo@ref:path/to/package";
 
-/// Anchored owner/repo-segment pattern: the safe token set a single `owner` or
-/// `repo` segment of a package reference may draw from (letters, digits, `.`, `_`,
-/// `-`). A `/` is deliberately absent — it separates owner from repo, so neither
-/// segment may itself contain one.
-fn owner_repo_segment_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new("^[A-Za-z0-9_.-]+$").expect("static owner/repo segment regex"))
-}
-
 /// Anchored pattern for the `ref` and `path` parts of a package reference: the
 /// safe token set (letters, digits, `.`, `_`, `/`, `-`). The leading-`/` and
 /// `..`-segment checks run separately so their 422 messages can be specific.
@@ -516,12 +507,8 @@ pub(crate) fn parse_package_ref(value: &str) -> Result<PackageRef, AppError> {
         .split_once('/')
         .expect("a single `/` is present after the count check");
     for (segment, which) in [(owner, "owner"), (repo, "repo")] {
-        if segment.is_empty() {
-            return Err(reject(&format!("the {which} must not be empty")));
-        }
-        if !owner_repo_segment_regex().is_match(segment) {
-            return Err(reject(&format!("the {which} must match ^[A-Za-z0-9_.-]+$")));
-        }
+        crate::package_identity::validate_github_repo_segment(segment)
+            .map_err(|reason| reject(&format!("the {which} is invalid: {reason}")))?;
     }
 
     // `ref`: non-empty, no `..` traversal segment, only the safe token set.

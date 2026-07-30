@@ -91,6 +91,26 @@ pub fn validate_canonical_path_segments(path: &str) -> Result<(), &'static str> 
     Ok(())
 }
 
+/// Validate one GitHub owner/repo path segment before it is used in a Contents
+/// API URL. GitHub repository identity is not a filesystem path; dot-only
+/// segments are rejected because URL builders normalize `.` / `..` path
+/// components instead of treating them as literal repository names.
+pub fn validate_github_repo_segment(segment: &str) -> Result<(), &'static str> {
+    if segment.is_empty() {
+        return Err("the segment must not be empty");
+    }
+    if segment == "." || segment == ".." {
+        return Err("the segment must not be `.` or `..`");
+    }
+    if !segment
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        return Err("the segment must match ^[A-Za-z0-9_.-]+$");
+    }
+    Ok(())
+}
+
 /// Validate an `[event_deps].packages` entry.
 ///
 /// Event dependencies intentionally address sibling packages by directory

@@ -11,9 +11,8 @@
 //! Secret hygiene: a package ref is non-secret public metadata; this module logs
 //! nothing.
 
-use std::sync::OnceLock;
-
 use regex::Regex;
+use std::sync::OnceLock;
 
 /// A fully-qualified package reference parsed from `owner/repo@ref:path/to/package`.
 ///
@@ -31,12 +30,6 @@ pub struct PackageRef {
     /// Package directory within the repo — contains `fkst.toml`
     /// (`^[A-Za-z0-9_./-]+$`, no leading `/`, no `..` segment).
     pub path: String,
-}
-
-/// Anchored charset for a single `owner` / `repo` segment.
-fn owner_repo_segment_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new("^[A-Za-z0-9_.-]+$").expect("static owner/repo segment regex"))
 }
 
 /// Anchored charset shared by the `@ref` and the `:path` fields.
@@ -86,12 +79,9 @@ pub fn package_name_from_path(path: &str) -> &str {
 /// Enforce the `owner` / `repo` segment charset (also rejects an empty segment,
 /// e.g. a leading/trailing `/`).
 fn validate_owner_repo_segment(segment: &str, which: &str, raw: &str) -> Result<(), String> {
-    if !owner_repo_segment_regex().is_match(segment) {
-        return Err(format!(
-            "package ref {raw:?} has an invalid {which} {segment:?}: must match ^[A-Za-z0-9_.-]+$"
-        ));
-    }
-    Ok(())
+    crate::package_identity::validate_github_repo_segment(segment).map_err(|reason| {
+        format!("package ref {raw:?} has an invalid {which} {segment:?}: {reason}")
+    })
 }
 
 /// Enforce the `@ref` charset + the `..`-segment ban (a `..` could escape the
@@ -190,6 +180,17 @@ mod tests {
     fn rejects_illegal_owner_chars() {
         let err = parse_package_ref("bad owner/r@dev:pkg").expect_err("space in owner must fail");
         assert!(err.contains("owner"), "must name the field: {err}");
+    }
+
+    #[test]
+    fn rejects_dot_only_owner_or_repo_segments() {
+        for raw in ["./r@dev:pkg", "../r@dev:pkg", "o/.@dev:pkg"] {
+            let err = parse_package_ref(raw).expect_err("dot-only segment must fail");
+            assert!(
+                err.contains("`.`") || err.contains(".."),
+                "must name the dot-segment rule: {err}"
+            );
+        }
     }
 
     #[test]

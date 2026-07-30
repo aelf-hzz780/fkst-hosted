@@ -30,6 +30,11 @@ pub(super) struct WorkProjection {
     pub labels_by_session: HashMap<String, Vec<String>>,
 }
 
+pub(super) struct WorkMetadataReads<'a> {
+    pub contents_cache: GitHubContentsCache,
+    pub public_read_token: Option<&'a SecretString>,
+}
+
 /// Resolve every registration's effective labels, fetch each distinct label's issues
 /// once, and return the per-session issues plus the resolved label sets.
 pub(super) async fn work_issues_by_session(
@@ -39,15 +44,16 @@ pub(super) async fn work_issues_by_session(
     repo: &str,
     regs: &mut [SessionRegistration],
     work_label_namespace: Option<&str>,
-    contents_cache: GitHubContentsCache,
+    metadata_reads: WorkMetadataReads<'_>,
 ) -> Result<WorkProjection, AppError> {
     let mut contents_reader = GitHubContentsReader::new(
         &gh.client,
         &gh.api_base,
         Some(token),
         Some((owner, repo)),
-        Some(contents_cache),
+        Some(metadata_reads.contents_cache),
     )
+    .with_public_read_token(metadata_reads.public_read_token)
     .with_authenticated_read_cache(false);
     let effective = resolve_effective_packages(&mut contents_reader, regs).await;
     if let Some(reason) = effective.deferred {
