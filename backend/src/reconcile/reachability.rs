@@ -27,7 +27,7 @@
 //! standard bearer credential, sent only as an `Authorization` header, never logged.
 
 use crate::goals::trigger_parse::PackageRef;
-use crate::reconcile::github_contents::{json_accept_header, ContentsError, GitHubContentsReader};
+use crate::reconcile::github_contents::{raw_accept_header, ContentsError, GitHubContentsReader};
 
 /// The manifest file a valid package directory must contain. Its presence at
 /// `{path}/fkst.toml` is what the `200` proves.
@@ -71,7 +71,7 @@ async fn probe_one(
     reader: &mut GitHubContentsReader<'_>,
 ) -> Result<(), ProbeFailure> {
     let path = format!("{}/{}", r.path, PACKAGE_MANIFEST);
-    match reader.read_raw(r, &path, json_accept_header()).await {
+    match reader.read_raw(r, &path, raw_accept_header()).await {
         Ok(_) => Ok(()),
         Err(ContentsError::NotFound) => Err(ProbeFailure::Unreachable(format!(
             "not reachable ({PACKAGE_MANIFEST} not found at ref {:?} path {:?}); check the \

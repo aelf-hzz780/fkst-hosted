@@ -190,6 +190,46 @@ async fn spawn_reachability_rate_limit_defers_without_flagging_invalid() {
 }
 
 #[tokio::test]
+async fn spawn_reachability_token_mint_failure_defers_without_anonymous_probe() {
+    let server = MockServer::start().await;
+    let backend = Arc::new(FakeSessionBackend::default());
+    let api = Arc::new(RecordingApi::default().with_mint_errors([GithubAppError::RateLimited(60)]));
+    let mut ctx = test_ctx_with_github(backend.clone(), tokens(api.clone()));
+    ctx.config.github_api_base_url = server.uri();
+
+    let reg = registration();
+    let repo = reg.repo.clone();
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("should-not-read"))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    execute(
+        ReconcileAction::Spawn {
+            reg,
+            detected_work_labels: vec!["fkst-run".to_string()],
+        },
+        &repo,
+        &ctx,
+    )
+    .await;
+
+    assert!(
+        backend.ensured.lock().unwrap().is_empty(),
+        "token mint failure must defer the spawn"
+    );
+    assert!(
+        api.comments.lock().unwrap().is_empty(),
+        "token mint failure must not call flag_invalid/comment"
+    );
+    assert!(
+        api.labels_added.lock().unwrap().is_empty(),
+        "token mint failure must not latch the invalid label"
+    );
+}
+
+#[tokio::test]
 async fn recover_credentials_action_rebuilds_the_full_bundle_through_ensure_session() {
     let backend = Arc::new(FakeSessionBackend::default());
     let ctx = test_ctx(backend.clone());

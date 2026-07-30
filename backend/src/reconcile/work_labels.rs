@@ -22,7 +22,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::Deserialize;
 
 use crate::goals::trigger_parse::PackageRef;
-use crate::package_identity::{PackageRefId, MAX_WORK_LABEL_NODES};
+use crate::package_identity::{
+    validate_event_dep_package_name, PackageRefId, MAX_WORK_LABEL_NODES,
+};
 use crate::reconcile::desired::SessionRegistration;
 use crate::reconcile::github_contents::{raw_accept_header, ContentsError, GitHubContentsReader};
 
@@ -199,6 +201,9 @@ struct EventDeps {
 /// their transitive `[event_deps]` closure. Unreachable or unparseable manifests
 /// contribute nothing (the wake-gate degrades to the trigger's explicit label);
 /// transient/rate-limited reads return [`WorkLabelDiscoveryError::Deferred`].
+/// Deterministic author-controlled graph errors return
+/// [`WorkLabelDiscoveryError::Invalid`] so callers can demote only the offending
+/// registration while preserving healthy siblings in the same repo pass.
 pub async fn resolve_work_labels(
     reader: &mut GitHubContentsReader<'_>,
     packages: &[PackageRef],
@@ -215,7 +220,7 @@ pub async fn resolve_work_labels(
             continue;
         }
         if visited.len() > MAX_WORK_LABEL_NODES {
-            return Err(WorkLabelDiscoveryError::Deferred(format!(
+            return Err(WorkLabelDiscoveryError::Invalid(format!(
                 "work-label discovery touched more than {MAX_WORK_LABEL_NODES} package nodes"
             )));
         }
@@ -237,6 +242,11 @@ pub async fn resolve_work_labels(
             if name.is_empty() {
                 continue;
             }
+            validate_event_dep_package_name(name).map_err(|reason| {
+                WorkLabelDiscoveryError::Invalid(format!(
+                    "event dependency package name {name:?} is invalid: {reason}"
+                ))
+            })?;
             worklist.push(PackageRef {
                 owner: node.owner.clone(),
                 repo: node.repo.clone(),
@@ -246,6 +256,20 @@ pub async fn resolve_work_labels(
         }
     }
     Ok(labels)
+}
+
+/// The outcome of resolving all registrations' work-label sets for one pass.
+pub struct WorkLabelSets {
+    /// `session_id -> logical work-label set` for registrations that resolved
+    /// cleanly. Invalid registrations have no entry here and are listed under
+    /// [`Self::demotions`].
+    pub by_session: HashMap<String, Vec<String>>,
+    /// `(trigger_issue, reason)` demotion markers for deterministic package graph
+    /// errors found while discovering labels.
+    pub demotions: Vec<(i64, String)>,
+    /// A non-author-actionable upstream failure. When set, callers must abort the
+    /// pass without demoting sessions or executing plan actions from partial data.
+    pub deferred: Option<String>,
 }
 
 /// Resolve every registration's complete work-label set: its explicit
@@ -259,16 +283,34 @@ pub async fn resolve_work_labels(
 pub async fn resolve_work_label_sets(
     reader: &mut GitHubContentsReader<'_>,
     regs: &[SessionRegistration],
-) -> Result<HashMap<String, Vec<String>>, WorkLabelDiscoveryError> {
-    let mut discovered_cache: HashMap<String, BTreeSet<String>> = HashMap::new();
+) -> WorkLabelSets {
+    let mut discovered_cache: HashMap<String, Result<BTreeSet<String>, WorkLabelDiscoveryError>> =
+        HashMap::new();
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut demotions: Vec<(i64, String)> = Vec::new();
+    let mut deferred = None;
+
     for reg in regs {
         let discovered = match discovered_cache.get(&reg.config_hash) {
-            Some(set) => set.clone(),
+            Some(cached) => cached.clone(),
             None => {
-                let set = resolve_work_labels(reader, &reg.effective_packages).await?;
-                discovered_cache.insert(reg.config_hash.clone(), set.clone());
-                set
+                let result = resolve_work_labels(reader, &reg.effective_packages).await;
+                discovered_cache.insert(reg.config_hash.clone(), result.clone());
+                result
+            }
+        };
+        let discovered = match discovered {
+            Ok(set) => set,
+            Err(WorkLabelDiscoveryError::Invalid(reason)) => {
+                demotions.push((
+                    reg.trigger_issue,
+                    format!("package work-label discovery failed: {reason}"),
+                ));
+                continue;
+            }
+            Err(WorkLabelDiscoveryError::Deferred(reason)) => {
+                deferred = Some(reason);
+                break;
             }
         };
         let mut labels = discovered;
@@ -277,7 +319,12 @@ pub async fn resolve_work_label_sets(
         }
         out.insert(reg.session_id.clone(), labels.into_iter().collect());
     }
-    Ok(out)
+    demotions.sort_by_key(|(issue, _)| *issue);
+    WorkLabelSets {
+        by_session: out,
+        demotions,
+        deferred,
+    }
 }
 
 /// Fetch + parse one package's `fkst.toml` via the GitHub raw contents API.
@@ -299,6 +346,8 @@ async fn fetch_manifest(
 pub enum WorkLabelDiscoveryError {
     #[error("{0}")]
     Deferred(String),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 #[cfg(test)]

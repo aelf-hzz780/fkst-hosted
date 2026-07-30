@@ -12,8 +12,10 @@ use secrecy::SecretString;
 use crate::error::AppError;
 use crate::reconcile::desired::SessionRegistration;
 use crate::reconcile::effective_packages::resolve_effective_packages;
-use crate::reconcile::github_contents::GitHubContentsReader;
-use crate::reconcile::work_labels::{apply_work_label_namespace, resolve_work_label_sets};
+use crate::reconcile::github_contents::{GitHubContentsCache, GitHubContentsReader};
+use crate::reconcile::work_labels::{
+    apply_work_label_namespace, resolve_work_label_sets, WorkLabelSets,
+};
 use crate::routes::dashboard::{DashboardGithub, IssueWithMeta};
 
 /// The work projection for a repo's sessions: each session's issues plus the
@@ -37,14 +39,16 @@ pub(super) async fn work_issues_by_session(
     repo: &str,
     regs: &mut [SessionRegistration],
     work_label_namespace: Option<&str>,
+    contents_cache: GitHubContentsCache,
 ) -> Result<WorkProjection, AppError> {
     let mut contents_reader = GitHubContentsReader::new(
         &gh.client,
         &gh.api_base,
         Some(token),
         Some((owner, repo)),
-        None,
-    );
+        Some(contents_cache),
+    )
+    .with_authenticated_read_cache(false);
     let effective = resolve_effective_packages(&mut contents_reader, regs).await;
     if let Some(reason) = effective.deferred {
         return Err(AppError::Unavailable(format!(
@@ -72,16 +76,35 @@ pub(super) async fn work_issues_by_session(
         resolved_regs.push(reg.clone());
     }
 
-    let logical_labels_by_session = resolve_work_label_sets(&mut contents_reader, &resolved_regs)
-        .await
-        .map_err(|error| {
-            AppError::Unavailable(format!(
-                "github package work-label metadata temporarily unavailable: {error}"
-            ))
-        })?;
+    let WorkLabelSets {
+        by_session: logical_labels_by_session,
+        demotions: work_label_demotions,
+        deferred: work_label_deferred,
+    } = resolve_work_label_sets(&mut contents_reader, &resolved_regs).await;
+    if let Some(reason) = work_label_deferred {
+        return Err(AppError::Unavailable(format!(
+            "github package work-label metadata temporarily unavailable: {reason}"
+        )));
+    }
+    if !work_label_demotions.is_empty() {
+        for (trigger_issue, reason) in &work_label_demotions {
+            tracing::debug!(
+                trigger_issue,
+                reason = %reason,
+                "canvas work projection: package work-label discovery failed"
+            );
+        }
+    }
+    let demoted_issues: HashSet<i64> = work_label_demotions
+        .iter()
+        .map(|(issue, _)| *issue)
+        .collect();
     let mut labels_by_session = HashMap::new();
     let mut effective_regs = Vec::with_capacity(resolved_regs.len());
     for reg in resolved_regs {
+        if demoted_issues.contains(&reg.trigger_issue) {
+            continue;
+        }
         let logical = logical_labels_by_session
             .get(&reg.session_id)
             .cloned()

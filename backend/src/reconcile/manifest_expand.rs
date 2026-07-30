@@ -246,6 +246,9 @@ fn manifest_read_error(error: ContentsError) -> ManifestError {
         ContentsError::NotFound => ManifestError::NotFound,
         ContentsError::AccessDenied => ManifestError::Fetch("access denied".to_string()),
         ContentsError::InvalidBody(reason) => ManifestError::Fetch(reason),
+        ContentsError::AuthUnavailable => {
+            ManifestError::Deferred("authorization temporarily unavailable".to_string())
+        }
         ContentsError::Transient(reason) => ManifestError::Deferred(reason),
         ContentsError::RateLimited { retry_after_secs } => {
             ManifestError::Deferred(format!("rate limited; retry after {retry_after_secs}s"))

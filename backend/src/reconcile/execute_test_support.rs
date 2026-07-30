@@ -53,6 +53,9 @@ pub(super) struct RecordingApi {
     /// falls back to [`FULL_TOKEN_TTL`]. Lets a test reproduce the near-expiry token
     /// that #3410 leaked into the shared cache.
     mint_lifetimes: Mutex<VecDeque<Duration>>,
+    /// Scripted failures for successive token mints. Used by spawn-path tests to
+    /// prove auth-unavailable package probes defer instead of retrying anonymously.
+    mint_errors: Mutex<VecDeque<GithubAppError>>,
     /// The permissions each mint requested, in call order. Only an
     /// installation-wide mint records `None`; every repo-scoped mint records
     /// `Some(..)`, with a `perms: None` caller recording `default_permissions()`
@@ -67,6 +70,11 @@ impl RecordingApi {
     /// [`FULL_TOKEN_TTL`]).
     pub(super) fn with_mint_lifetimes(self, lifetimes: impl IntoIterator<Item = Duration>) -> Self {
         *self.mint_lifetimes.lock().unwrap() = lifetimes.into_iter().collect();
+        self
+    }
+
+    pub(super) fn with_mint_errors(self, errors: impl IntoIterator<Item = GithubAppError>) -> Self {
+        *self.mint_errors.lock().unwrap() = errors.into_iter().collect();
         self
     }
 
@@ -113,6 +121,9 @@ impl GithubApi for RecordingApi {
         _id: InstallationId,
         req: &InstallationTokenRequest,
     ) -> Result<InstallationToken, GithubAppError> {
+        if let Some(error) = self.mint_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
         let nth = self.mint_count.fetch_add(1, Ordering::SeqCst) + 1;
         self.mint_perms
             .lock()

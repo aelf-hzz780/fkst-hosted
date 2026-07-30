@@ -7,11 +7,14 @@ use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::{
-    apply_work_label_namespace, provider_session_issue_title, resolve_work_labels,
-    validate_work_label_namespace, GITHUB_LABEL_NAME_MAX_CHARS,
+    apply_work_label_namespace, provider_session_issue_title, resolve_work_label_sets,
+    resolve_work_labels, validate_work_label_namespace, WorkLabelDiscoveryError,
+    GITHUB_LABEL_NAME_MAX_CHARS,
 };
 use crate::goals::trigger_parse::PackageRef;
+use crate::models::RepoRef;
 use crate::package_identity::MAX_WORK_LABEL_NODES;
+use crate::reconcile::desired::{SessionDef, SessionRegistration};
 use crate::reconcile::github_contents::GitHubContentsReader;
 
 fn pkg(owner: &str, repo: &str, git_ref: &str, path: &str) -> PackageRef {
@@ -25,6 +28,46 @@ fn pkg(owner: &str, repo: &str, git_ref: &str, path: &str) -> PackageRef {
 
 fn tok() -> SecretString {
     SecretString::from("t".to_string())
+}
+
+fn reg(
+    session_id: &str,
+    trigger_issue: i64,
+    config_hash: &str,
+    packages: Vec<PackageRef>,
+    work_label: Option<&str>,
+) -> SessionRegistration {
+    SessionRegistration {
+        installation_id: 42,
+        repo: RepoRef {
+            owner: "o".to_string(),
+            name: "r".to_string(),
+        },
+        trigger_issue,
+        trigger_author_id: 7,
+        trigger_author_login: "author".to_string(),
+        creator_login: "author".to_string(),
+        creator_id: Some(7),
+        def: SessionDef {
+            name: session_id.to_string(),
+            packages: packages.clone(),
+            manifest_refs: vec![],
+            work_label: work_label.map(str::to_string),
+            environment: None,
+            output_lang: None,
+            engine_config: std::collections::BTreeMap::new(),
+            source_branch: None,
+            target_branch: None,
+            package_env: crate::goals::package_env::PackageEnv::new(),
+        },
+        effective_packages: packages,
+        effective_package_env: crate::goals::package_env::PackageEnv::new(),
+        session_id: session_id.to_string(),
+        config_hash: config_hash.to_string(),
+        auto_merge: false,
+        log_access: vec![],
+        collaborators: vec![],
+    }
 }
 
 async fn resolve(
@@ -229,7 +272,25 @@ async fn missing_or_sectionless_manifests_contribute_nothing() {
 }
 
 #[tokio::test]
-async fn work_label_discovery_defers_when_the_package_graph_exceeds_the_node_limit() {
+async fn work_label_discovery_allows_exactly_the_node_limit() {
+    let server = MockServer::start().await;
+    let packages: Vec<PackageRef> = (0..MAX_WORK_LABEL_NODES)
+        .map(|i| pkg("o", "r", "main", &format!("packages/node-{i}")))
+        .collect();
+
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader =
+        GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
+    let labels = resolve_work_labels(&mut reader, &packages)
+        .await
+        .expect("exactly the node cap is valid");
+
+    assert!(labels.is_empty());
+}
+
+#[tokio::test]
+async fn work_label_discovery_invalid_when_the_package_graph_exceeds_the_node_limit() {
     let server = MockServer::start().await;
     let packages: Vec<PackageRef> = (0..=MAX_WORK_LABEL_NODES)
         .map(|i| pkg("o", "r", "main", &format!("packages/node-{i}")))
@@ -241,11 +302,91 @@ async fn work_label_discovery_defers_when_the_package_graph_exceeds_the_node_lim
         GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
     let err = resolve_work_labels(&mut reader, &packages)
         .await
-        .expect_err("over-limit package graph defers the pass");
+        .expect_err("over-limit package graph is invalid");
 
+    assert!(matches!(err, WorkLabelDiscoveryError::Invalid(_)));
     assert!(
         err.to_string().contains(&MAX_WORK_LABEL_NODES.to_string()),
         "error should name the work-label node cap: {err}"
+    );
+}
+
+#[tokio::test]
+async fn malicious_event_dep_package_name_is_rejected_before_followup_http() {
+    let server = MockServer::start().await;
+    mount_manifest(
+        &server,
+        "o/r/contents/packages/root",
+        "main",
+        "[event_deps]\npackages = [\"../../../../../repos/target/private/contents/secret\"]\n",
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/target/private/contents/secret/fkst.toml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("should-not-read"))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader =
+        GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
+    let err = resolve_work_labels(&mut reader, &[pkg("o", "r", "main", "packages/root")])
+        .await
+        .expect_err("malicious event dependency is invalid");
+
+    assert!(matches!(err, WorkLabelDiscoveryError::Invalid(_)));
+    assert!(err.to_string().contains("event dependency"));
+}
+
+#[tokio::test]
+async fn work_label_set_demotion_does_not_block_healthy_sibling() {
+    let server = MockServer::start().await;
+    mount_manifest(
+        &server,
+        "o/r/contents/packages/bad",
+        "main",
+        "[event_deps]\npackages = [\"../escape\"]\n",
+    )
+    .await;
+    mount_manifest(
+        &server,
+        "o/r/contents/packages/good",
+        "main",
+        "[github]\nwork_labels = [\"fkst-good\"]\n",
+    )
+    .await;
+
+    let regs = vec![
+        reg(
+            "bad",
+            10,
+            "bad-hash",
+            vec![pkg("o", "r", "main", "packages/bad")],
+            None,
+        ),
+        reg(
+            "good",
+            11,
+            "good-hash",
+            vec![pkg("o", "r", "main", "packages/good")],
+            Some("explicit-good"),
+        ),
+    ];
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader =
+        GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
+    let outcome = resolve_work_label_sets(&mut reader, &regs).await;
+
+    assert!(outcome.deferred.is_none());
+    assert_eq!(outcome.demotions.len(), 1);
+    assert_eq!(outcome.demotions[0].0, 10);
+    assert!(!outcome.by_session.contains_key("bad"));
+    assert_eq!(
+        outcome.by_session.get("good").cloned().unwrap_or_default(),
+        vec!["explicit-good".to_string(), "fkst-good".to_string()]
     );
 }
 

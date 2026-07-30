@@ -54,6 +54,7 @@ fn app_with(webhook_secret: bool, chat: bool) -> axum::Router {
         storage: None,
         log_registry: Default::default(),
         log_bundle_cache: Default::default(),
+        contents_cache: Default::default(),
         disposable_environments: Default::default(),
         self_router: empty_self_router(),
         chat,

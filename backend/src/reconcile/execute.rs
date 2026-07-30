@@ -244,11 +244,21 @@ async fn spawn_session(
     //    uses the target repo installation token where scoped and only falls back
     //    anonymously for out-of-scope package repos where GitHub may hide public content
     //    from that token.
-    let reach_token = ctx.github.token_for_repo(&owner_repo, None).await.ok();
+    let reach_token = match ctx.github.token_for_repo(&owner_repo, None).await {
+        Ok(token) => token,
+        Err(error) => {
+            tracing::warn!(
+                session_id = %reg.session_id,
+                error = %error,
+                "reconcile spawn: package reachability auth unavailable; preserving current state"
+            );
+            return;
+        }
+    };
     let mut contents_reader = GitHubContentsReader::new(
         &ctx.http,
         &ctx.config.github_api_base_url,
-        reach_token.as_ref(),
+        Some(&reach_token),
         Some((&reg.repo.owner, &reg.repo.name)),
         Some(ctx.contents_cache.clone()),
     );

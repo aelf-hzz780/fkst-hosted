@@ -327,6 +327,7 @@ async fn main() -> ExitCode {
         storage,
         log_registry,
         log_bundle_cache: fkst_control_plane::log_bundle_cache::LogBundleCache::new(),
+        contents_cache: fkst_control_plane::reconcile::new_github_contents_cache(),
         disposable_environments,
         // Filled by `build_router` with the router it returns, so chat tools can
         // dispatch through it (see `AppState::self_router`).

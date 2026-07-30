@@ -35,7 +35,9 @@ use crate::reconcile::registry::parse_registration;
 use crate::reconcile::trigger_authz::{
     check_trigger_creator, TriggerAuthzCache, TriggerGateDecision,
 };
-use crate::reconcile::work_labels::{apply_work_label_namespace, resolve_work_label_sets};
+use crate::reconcile::work_labels::{
+    apply_work_label_namespace, resolve_work_label_sets, WorkLabelSets,
+};
 
 use super::{
     SUBSTRATE_ANNOUNCED_LABEL, SUBSTRATE_CONFIG_REJECTED_LABEL, SUBSTRATE_INVALID_LABEL,
@@ -348,7 +350,11 @@ pub async fn reconcile_repo(
     // immutable per session config), bounding the manifest fetches to one resolve per
     // distinct session config. Walks each session's EFFECTIVE package set (I7), so a
     // manifest's packages' `[github].work_labels` are auto-discovered too.
-    let logical_work_labels_by_session = resolve_work_label_sets(
+    let WorkLabelSets {
+        by_session: logical_work_labels_by_session,
+        demotions: work_label_discovery_demotions,
+        deferred: work_label_discovery_deferred,
+    } = resolve_work_label_sets(
         &mut GitHubContentsReader::new(
             &ctx.http,
             &ctx.config.github_api_base_url,
@@ -358,12 +364,25 @@ pub async fn reconcile_repo(
         ),
         &regs,
     )
-    .await
-    .map_err(|error| {
-        AppError::Unavailable(format!(
-            "github package work-label metadata temporarily unavailable: {error}"
-        ))
-    })?;
+    .await;
+    if let Some(reason) = work_label_discovery_deferred {
+        return Err(AppError::Unavailable(format!(
+            "github package work-label metadata temporarily unavailable: {reason}"
+        )));
+    }
+    if !work_label_discovery_demotions.is_empty() {
+        let losers: HashSet<i64> = work_label_discovery_demotions
+            .iter()
+            .map(|(issue, _)| *issue)
+            .collect();
+        tracing::info!(
+            owner_repo = %owner_repo,
+            demoted = work_label_discovery_demotions.len(),
+            "reconcile: package work-label discovery failed; demoting trigger(s) to invalid"
+        );
+        regs.retain(|reg| !losers.contains(&reg.trigger_issue));
+        invalid.extend(work_label_discovery_demotions);
+    }
 
     // Apply the deployment/provider namespace after package discovery. Trigger bodies
     // and package manifests stay provider-neutral; every GitHub-facing operation below

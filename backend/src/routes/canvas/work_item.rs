@@ -29,7 +29,9 @@ use crate::reconcile::desired::{config_hash, SessionDef, SessionRegistration};
 use crate::reconcile::effective_packages::resolve_effective_packages;
 use crate::reconcile::github_contents::GitHubContentsReader;
 use crate::reconcile::work_authz::is_work_author_allowed;
-use crate::reconcile::work_labels::{apply_work_label_namespace, resolve_work_label_sets};
+use crate::reconcile::work_labels::{
+    apply_work_label_namespace, resolve_work_label_sets, WorkLabelSets,
+};
 use crate::reconcile::{effective_creator, CreatorResolution, SessionCreator};
 use crate::routes::canvas::sessions::validate_repo_segment;
 use crate::routes::dashboard::{bearer_token, DashboardGithub};
@@ -322,8 +324,9 @@ pub(super) async fn create_work_item(
         &gh.api_base,
         Some(&token),
         Some((&owner, &name)),
-        None,
-    );
+        Some(state.contents_cache.clone()),
+    )
+    .with_authenticated_read_cache(false);
     let effective =
         resolve_effective_packages(&mut contents_reader, std::slice::from_ref(&reg)).await;
     if let Some(reason) = effective.deferred {
@@ -343,14 +346,25 @@ pub(super) async fn create_work_item(
         )));
     };
     reg.effective_packages = packages.clone();
-    let mut label_sets = resolve_work_label_sets(&mut contents_reader, std::slice::from_ref(&reg))
-        .await
-        .map_err(|error| {
-            AppError::Unavailable(format!(
-                "github package work-label metadata temporarily unavailable: {error}"
-            ))
-        })?;
-    let logical = label_sets.remove(&reg.session_id).unwrap_or_default();
+    let WorkLabelSets {
+        mut by_session,
+        demotions: work_label_demotions,
+        deferred: work_label_deferred,
+    } = resolve_work_label_sets(&mut contents_reader, std::slice::from_ref(&reg)).await;
+    if let Some(reason) = work_label_deferred {
+        return Err(AppError::Unavailable(format!(
+            "github package work-label metadata temporarily unavailable: {reason}"
+        )));
+    }
+    if let Some((_, reason)) = work_label_demotions
+        .iter()
+        .find(|(issue, _)| *issue == reg.trigger_issue)
+    {
+        return Err(AppError::Unprocessable(format!(
+            "this session cannot accept work because {reason}"
+        )));
+    }
+    let logical = by_session.remove(&reg.session_id).unwrap_or_default();
     let applicable = apply_work_label_namespace(
         &logical,
         state.config.reconcile.work_label_namespace.as_deref(),

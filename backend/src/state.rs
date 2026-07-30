@@ -7,7 +7,7 @@ use crate::disposable_environment::DisposableEnvironmentRegistry;
 use crate::github_app::GithubAppTokens;
 use crate::log_access::LogAccessRegistry;
 use crate::log_bundle_cache::LogBundleCache;
-use crate::reconcile::ReconcileDispatcher;
+use crate::reconcile::{GitHubContentsCache, ReconcileDispatcher};
 use crate::recovery::RecoveryMonitor;
 use crate::session_backend::SessionBackend;
 use crate::storage::ChronoStorageClient;
@@ -59,6 +59,11 @@ pub struct AppState {
     /// and the whole-bundle download share one storage fetch per ~30s window instead
     /// of re-downloading + re-gunzipping on every request. A cheap `Arc`-backed handle.
     pub log_bundle_cache: LogBundleCache,
+    /// Process-local cache for read-side GitHub package metadata requests made by
+    /// dashboard/canvas handlers. It mirrors the reconciler's contents cache so
+    /// request-time projections do not repeatedly consume anonymous public-read
+    /// quota when a package repo sits outside the current user's credential scope.
+    pub contents_cache: GitHubContentsCache,
     /// Private, process-local create-request handoff for disposable session
     /// environments. Shared with the active reconciler; never exposed by a read
     /// route or backed by durable storage.

@@ -91,6 +91,28 @@ pub fn validate_canonical_path_segments(path: &str) -> Result<(), &'static str> 
     Ok(())
 }
 
+/// Validate an `[event_deps].packages` entry.
+///
+/// Event dependencies intentionally address sibling packages by directory
+/// basename under `packages/<name>` in the SAME repo/ref as the declaring
+/// package. They are not fully-qualified package refs and must not carry path,
+/// URL, query, or fragment semantics.
+pub fn validate_event_dep_package_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("the package name must not be empty");
+    }
+    if name == "." || name == ".." {
+        return Err("the package name must not be `.` or `..`");
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        return Err("the package name must match ^[A-Za-z0-9_.-]+$");
+    }
+    Ok(())
+}
+
 pub fn workspace_count(ids: impl IntoIterator<Item = PackageRefId>) -> usize {
     ids.into_iter()
         .map(|id| id.workspace_id())

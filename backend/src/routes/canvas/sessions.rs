@@ -572,6 +572,7 @@ pub(super) async fn repo_sessions(
         &name,
         &mut registrations,
         state.config.reconcile.work_label_namespace.as_deref(),
+        state.contents_cache.clone(),
     )
     .await?;
     let mut registrations_by_issue: HashMap<_, _> = registrations

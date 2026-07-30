@@ -55,6 +55,7 @@ async fn mount(server: &MockServer, r: &PackageRef, status: u16) {
     Mock::given(method("GET"))
         .and(path(p))
         .and(query_param("ref", r.git_ref.as_str()))
+        .and(header("accept", raw_accept_header()))
         .respond_with(ResponseTemplate::new(status))
         .mount(server)
         .await;
@@ -73,6 +74,7 @@ async fn mount_authenticated_status_then_anonymous_status(
     Mock::given(method("GET"))
         .and(path(p.as_str()))
         .and(query_param("ref", r.git_ref.as_str()))
+        .and(header("accept", raw_accept_header()))
         .and(header("authorization", "Bearer reach-token"))
         .respond_with(ResponseTemplate::new(authenticated_status))
         .expect(1)
@@ -81,6 +83,7 @@ async fn mount_authenticated_status_then_anonymous_status(
     Mock::given(method("GET"))
         .and(path(p))
         .and(query_param("ref", r.git_ref.as_str()))
+        .and(header("accept", raw_accept_header()))
         .and(|request: &Request| !request.headers.contains_key("authorization"))
         .respond_with(ResponseTemplate::new(anonymous_status))
         .expect(1)
@@ -137,6 +140,40 @@ async fn authenticated_404_followed_by_anonymous_404_stays_not_found() {
         failures[0].1.contains("not reachable"),
         "reason: {}",
         failures[0].1
+    );
+}
+
+#[tokio::test]
+async fn scoped_403_defers_instead_of_flagging_unreachable() {
+    let server = MockServer::start().await;
+    let r = pkg("acme", "site", "main", "packages/workflow-dev");
+    Mock::given(method("GET"))
+        .and(path(
+            "/repos/acme/site/contents/packages/workflow-dev/fkst.toml",
+        ))
+        .and(query_param("ref", "main"))
+        .and(header("authorization", "Bearer reach-token"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/repos/acme/site/contents/packages/workflow-dev/fkst.toml",
+        ))
+        .and(|request: &Request| !request.headers.contains_key("authorization"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let token = tok();
+    let err = reachable(&server, &[r], Some(&token))
+        .await
+        .expect_err("scoped authorization failures defer");
+    assert!(
+        matches!(err, ReachabilityError::Deferred(_)),
+        "scoped auth failure must preserve live state: {err:?}"
     );
 }
 
