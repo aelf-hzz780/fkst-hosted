@@ -39,7 +39,9 @@ use crate::reconcile::{
 use crate::routes::canvas::github::RepoPull;
 use crate::routes::canvas::parse_trigger_registration;
 use crate::routes::canvas::types::{render_package_ref, IssueDetail};
-use crate::routes::canvas::work_projection::{work_issues_by_session, WorkMetadataReads};
+use crate::routes::canvas::work_projection::{
+    work_issues_by_session, WorkMetadataReads, WorkProjectionContext,
+};
 use crate::routes::dashboard::{bearer_token, status_labels, DashboardGithub, IssueWithMeta};
 use crate::state::AppState;
 
@@ -571,10 +573,15 @@ pub(super) async fn repo_sessions(
         &owner,
         &name,
         &mut registrations,
-        state.config.reconcile.work_label_namespace.as_deref(),
-        WorkMetadataReads {
-            contents_cache: state.contents_cache.clone(),
-            public_read_token: state.config.github_public_read_token.as_ref(),
+        WorkProjectionContext {
+            work_label_namespace: state.config.reconcile.work_label_namespace.as_deref(),
+            metadata_reads: WorkMetadataReads {
+                contents_cache: state.contents_cache.clone(),
+                public_metadata_governor: state.public_metadata_governor.clone(),
+                public_read_token: state.config.github_public_read_token.as_ref(),
+            },
+            access_policy: &state.config.access,
+            github_bot_login: state.config.reconcile.github_bot_login.as_deref(),
         },
     )
     .await?;

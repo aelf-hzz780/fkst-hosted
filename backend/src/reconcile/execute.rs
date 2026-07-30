@@ -88,6 +88,9 @@ pub struct ReconcileCtx {
     /// TTL cache shared by manifest expansion, work-label discovery, and package
     /// reachability contents reads across reconcile sweeps.
     pub contents_cache: crate::reconcile::GitHubContentsCache,
+    /// Shared public metadata request governor. Reachability must consume the same
+    /// provider-token budget as manifest and work-label metadata reads.
+    pub public_metadata_governor: crate::reconcile::PublicMetadataGovernor,
     /// The shared `session_id -> log-access context` registry the reconciler upserts
     /// each sweep so the identity-gated log-download endpoint can reverse a
     /// `session_id` to its authorization context. A cheap `Arc`-backed handle.
@@ -262,7 +265,8 @@ async fn spawn_session(
         Some((&reg.repo.owner, &reg.repo.name)),
         Some(ctx.contents_cache.clone()),
     )
-    .with_public_read_token(ctx.config.github_public_read_token.as_ref());
+    .with_public_read_token(ctx.config.github_public_read_token.as_ref())
+    .with_public_metadata_governor(ctx.public_metadata_governor.clone());
     if let Err(error) =
         reachability::check_reachable(&reg.effective_packages, &mut contents_reader).await
     {

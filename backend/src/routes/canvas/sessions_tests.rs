@@ -35,6 +35,7 @@ fn issue_json(number: i64, body: &str, labels: &[&str], state: &str) -> serde_js
             .iter()
             .map(|label| serde_json::json!({ "name": label }))
             .collect::<Vec<_>>(),
+        "assignees": [{ "login": "shining" }],
         "user": { "login": "shining", "id": 9 },
         "html_url": format!("https://github.com/acme/site/issues/{number}"),
         "created_at": "2026-07-01T00:00:00Z",
@@ -70,8 +71,8 @@ fn work_meta(number: i64, state: &str, labels: &[&str]) -> IssueWithMeta {
             body: String::new(),
             labels: labels.iter().map(|label| (*label).to_string()).collect(),
             state: state.to_string(),
-            assignees: Vec::new(),
-            user_login: "worker".to_string(),
+            assignees: vec!["shining".to_string()],
+            user_login: "shining".to_string(),
             user_id: 9,
         },
         html_url: format!("https://github.com/acme/site/issues/{number}"),

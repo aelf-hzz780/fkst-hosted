@@ -30,7 +30,8 @@ use crate::reconcile::desired::{plan_repo, plan_trigger_authorization, SessionRe
 use crate::reconcile::effective_packages::EffectivePackages;
 use crate::reconcile::execute::{execute, ReconcileCtx};
 use crate::reconcile::github_contents::{
-    validate_public_metadata_repo_pass_budget, GitHubContentsReader,
+    count_out_of_scope_metadata_refs, validate_public_metadata_repo_pass_budget,
+    GitHubContentsReader,
 };
 use crate::reconcile::pending::{PendingWork, SnapshotPending};
 use crate::reconcile::registry::parse_registration;
@@ -340,8 +341,13 @@ pub async fn reconcile_repo(
     // upsert; carries only public metadata (ids + the allow-list), never a token.
     record_log_contexts(ctx, &regs);
 
+    let manifest_public_metadata_nodes = count_out_of_scope_metadata_refs(
+        regs.iter().flat_map(|reg| reg.def.manifest_refs.iter()),
+        &repo.owner,
+        &repo.name,
+    );
     validate_public_metadata_repo_pass_budget(
-        regs.len(),
+        manifest_public_metadata_nodes,
         ctx.config.github_public_read_token.is_some(),
     )
     .map_err(|reason| {
@@ -375,7 +381,8 @@ pub async fn reconcile_repo(
             Some((&repo.owner, &repo.name)),
             Some(ctx.contents_cache.clone()),
         )
-        .with_public_read_token(ctx.config.github_public_read_token.as_ref()),
+        .with_public_read_token(ctx.config.github_public_read_token.as_ref())
+        .with_public_metadata_governor(ctx.public_metadata_governor.clone()),
         &regs,
     )
     .await;
@@ -406,6 +413,21 @@ pub async fn reconcile_repo(
         }
     }
 
+    let package_public_metadata_nodes = count_out_of_scope_metadata_refs(
+        regs.iter().flat_map(|reg| reg.effective_packages.iter()),
+        &repo.owner,
+        &repo.name,
+    );
+    validate_public_metadata_repo_pass_budget(
+        package_public_metadata_nodes,
+        ctx.config.github_public_read_token.is_some(),
+    )
+    .map_err(|reason| {
+        AppError::Unavailable(format!(
+            "github public package metadata admission rejected before HTTP: {reason}"
+        ))
+    })?;
+
     // Resolve each session's FULL work-label set (explicit ∪ package-discovered) ONCE
     // for this pass, keyed by session id. Shared by the reject surface (so it rejects
     // over the same set the pending gate authorizes over — no asymmetry) and the
@@ -425,7 +447,8 @@ pub async fn reconcile_repo(
             Some((&repo.owner, &repo.name)),
             Some(ctx.contents_cache.clone()),
         )
-        .with_public_read_token(ctx.config.github_public_read_token.as_ref()),
+        .with_public_read_token(ctx.config.github_public_read_token.as_ref())
+        .with_public_metadata_governor(ctx.public_metadata_governor.clone()),
         &regs,
     )
     .await;
@@ -596,8 +619,21 @@ pub async fn reconcile_repo(
             .get(&reg.session_id)
             .is_some_and(|labels| !labels.is_empty())
     });
+    let work_issue_labels: Vec<String> = if has_work_issue_labels {
+        let mut labels: Vec<String> = effective_work_labels_by_session
+            .values()
+            .flat_map(|labels| labels.iter().cloned())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        labels.sort();
+        labels
+    } else {
+        Vec::new()
+    };
     let work_issue_snapshot = if has_work_issue_labels {
-        WorkIssueSnapshot::fetch(ctx.listing.as_ref(), &token, repo).await?
+        WorkIssueSnapshot::fetch_for_labels(ctx.listing.as_ref(), &token, repo, &work_issue_labels)
+            .await?
     } else {
         WorkIssueSnapshot::from_issues(Vec::new())
     };

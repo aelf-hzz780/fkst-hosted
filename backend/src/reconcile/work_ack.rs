@@ -93,7 +93,8 @@ pub async fn ack_open_work_issues_with_bot(
     if regs.is_empty() {
         return;
     }
-    let snapshot = match WorkIssueSnapshot::fetch(listing, token, repo).await {
+    let labels = unique_work_labels(regs, work_labels_by_session);
+    let snapshot = match WorkIssueSnapshot::fetch_for_labels(listing, token, repo, &labels).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
             tracing::warn!(
@@ -115,6 +116,24 @@ pub async fn ack_open_work_issues_with_bot(
         &snapshot,
     )
     .await;
+}
+
+fn unique_work_labels(
+    regs: &[SessionRegistration],
+    work_labels_by_session: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for reg in regs {
+        for label in labels_for(reg, work_labels_by_session) {
+            let folded = label.to_ascii_lowercase();
+            if seen.insert(folded) {
+                out.push(label.clone());
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -216,19 +235,30 @@ fn labels_for<'a>(
 }
 
 fn issue_matches_labels(issue: &IssueMetadata, labels: &[String]) -> bool {
-    labels
-        .iter()
-        .any(|label| issue.labels.iter().any(|candidate| candidate == label))
+    labels.iter().any(|label| {
+        issue
+            .labels
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(label))
+    })
 }
 
 fn carries_label(issue: &IssueMetadata, label: &str) -> bool {
-    issue.labels.iter().any(|candidate| candidate == label)
+    issue
+        .labels
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(label))
 }
 
 fn first_matching_label<'a>(issue: &IssueMetadata, labels: &'a [String]) -> &'a str {
     labels
         .iter()
-        .find(|label| issue.labels.iter().any(|candidate| candidate == *label))
+        .find(|label| {
+            issue
+                .labels
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(label))
+        })
         .or_else(|| labels.first())
         .map(String::as_str)
         .unwrap_or("")

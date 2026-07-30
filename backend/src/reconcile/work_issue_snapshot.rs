@@ -11,6 +11,7 @@ use secrecy::SecretString;
 use crate::access_policy::AccessPolicy;
 use crate::error::AppError;
 use crate::github_app::listing::{GithubListing, IssueMetadata, IssueSummary};
+use crate::github_app::GithubAppError;
 use crate::models::RepoRef;
 use crate::reconcile::desired::SessionRegistration;
 use crate::reconcile::routing::{route_work_issue, WorkRouting};
@@ -32,6 +33,59 @@ impl WorkIssueSnapshot {
         let issues = listing
             .list_open_issues(token, &repo.owner, &repo.name)
             .await?;
+        Ok(Self { issues })
+    }
+
+    pub async fn fetch_for_labels(
+        listing: &dyn GithubListing,
+        token: &SecretString,
+        repo: &RepoRef,
+        work_labels: &[String],
+    ) -> Result<Self, AppError> {
+        if work_labels.is_empty() {
+            return Ok(Self::from_issues(Vec::new()));
+        }
+        match listing
+            .list_open_issues(token, &repo.owner, &repo.name)
+            .await
+        {
+            Ok(issues) => Ok(Self { issues }),
+            Err(error) if is_open_snapshot_capacity_error(&error) => {
+                tracing::warn!(
+                    owner = %repo.owner,
+                    name = %repo.name,
+                    labels = work_labels.len(),
+                    error = %error,
+                    "work snapshot exceeded repo-level cap; falling back to label-scoped REST listing"
+                );
+                Self::fetch_by_label_listing(listing, token, repo, work_labels).await
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn fetch_by_label_listing(
+        listing: &dyn GithubListing,
+        token: &SecretString,
+        repo: &RepoRef,
+        work_labels: &[String],
+    ) -> Result<Self, AppError> {
+        let mut seen_labels = HashSet::new();
+        let mut seen_issues = HashSet::new();
+        let mut issues = Vec::new();
+        for label in work_labels {
+            if !seen_labels.insert(normalize_label(label)) {
+                continue;
+            }
+            for issue in listing
+                .list_issues_by_label(token, &repo.owner, &repo.name, label)
+                .await?
+            {
+                if seen_issues.insert(issue.number) {
+                    issues.push(issue);
+                }
+            }
+        }
         Ok(Self { issues })
     }
 
@@ -80,6 +134,10 @@ impl WorkIssueSnapshot {
     }
 }
 
+fn is_open_snapshot_capacity_error(error: &GithubAppError) -> bool {
+    matches!(error, GithubAppError::Http(message) if message.contains("list_open_issues exceeded the maximum"))
+}
+
 fn normalized_label_set<'a>(labels: impl Iterator<Item = &'a str>) -> HashSet<String> {
     labels.map(normalize_label).collect()
 }
@@ -91,7 +149,9 @@ fn normalize_label(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::GithubActor;
     use crate::reconcile::desired::{SessionDef, SessionRegistration};
+    use async_trait::async_trait;
 
     fn issue(number: i64, labels: &[&str], assignees: &[&str], user_login: &str) -> IssueSummary {
         IssueSummary {
@@ -143,6 +203,65 @@ mod tests {
         }
     }
 
+    struct FallbackListing;
+
+    #[async_trait]
+    impl GithubListing for FallbackListing {
+        async fn list_open_issues(
+            &self,
+            _token: &SecretString,
+            _owner: &str,
+            _repo: &str,
+        ) -> Result<Vec<IssueSummary>, GithubAppError> {
+            Err(GithubAppError::Http(
+                "list_open_issues exceeded the maximum of 10 pages".to_string(),
+            ))
+        }
+
+        async fn list_issues_by_label(
+            &self,
+            _token: &SecretString,
+            _owner: &str,
+            _repo: &str,
+            label: &str,
+        ) -> Result<Vec<IssueSummary>, GithubAppError> {
+            Ok(vec![issue(10, &[label], &["alice"], "alice")])
+        }
+
+        async fn count_open_issues_with_label(
+            &self,
+            _token: &SecretString,
+            _owner: &str,
+            _repo: &str,
+            _label: &str,
+        ) -> Result<u64, GithubAppError> {
+            Ok(0)
+        }
+
+        async fn list_installations(
+            &self,
+            _app_jwt: &SecretString,
+        ) -> Result<Vec<crate::github_app::listing::InstallationSummary>, GithubAppError> {
+            Ok(Vec::new())
+        }
+
+        async fn list_installation_repos(
+            &self,
+            _token: &SecretString,
+        ) -> Result<Vec<RepoRef>, GithubAppError> {
+            Ok(Vec::new())
+        }
+
+        async fn list_repo_admins(
+            &self,
+            _token: &SecretString,
+            _owner: &str,
+            _repo: &str,
+        ) -> Result<Vec<GithubActor>, GithubAppError> {
+            Ok(Vec::new())
+        }
+    }
+
     #[test]
     fn snapshot_filters_labels_locally_without_search() {
         let snapshot = WorkIssueSnapshot::from_issues(vec![
@@ -152,5 +271,22 @@ mod tests {
         let labels = vec!["fkst-work".to_string()];
         assert_eq!(snapshot.issue_metadata_for_labels(&labels).len(), 1);
         assert!(snapshot.has_pending(&labels, &reg(), &AccessPolicy::default(), None));
+    }
+
+    #[tokio::test]
+    async fn oversized_repo_snapshot_falls_back_to_label_listing() {
+        let listing = FallbackListing;
+        let repo = RepoRef {
+            owner: "acme".to_string(),
+            name: "site".to_string(),
+        };
+        let token = SecretString::from("ghs_test".to_string());
+        let labels = vec!["fkst-work".to_string()];
+
+        let snapshot = WorkIssueSnapshot::fetch_for_labels(&listing, &token, &repo, &labels)
+            .await
+            .expect("capacity errors fall back to label-scoped REST listing");
+
+        assert_eq!(snapshot.issue_metadata_for_labels(&labels).len(), 1);
     }
 }

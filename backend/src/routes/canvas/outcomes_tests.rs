@@ -23,6 +23,7 @@ fn issue_json(number: i64, body: &str, labels: &[&str], state: &str) -> serde_js
         "body": body,
         "state": state,
         "labels": labels.iter().map(|l| serde_json::json!({ "name": l })).collect::<Vec<_>>(),
+        "assignees": [{ "login": "shining" }],
         "user": { "login": "shining", "id": 9 },
         "html_url": format!("https://github.com/acme/site/issues/{number}"),
         "created_at": "2026-07-01T00:00:00Z",

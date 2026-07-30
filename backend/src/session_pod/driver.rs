@@ -21,6 +21,7 @@ use secrecy::{ExposeSecret, SecretString};
 use tokio::process::Command;
 
 use crate::delivery_grants::{DEVLOOP_DELIVERY_GRANTS_ENV, SESSION_DELIVERY_GRANTS_ENV};
+use crate::package_identity::is_full_commit_sha;
 use crate::reserved_env::{is_reserved_env_key, LLM_ENV_KEY};
 use crate::session_spec::creds::CredsLayout;
 
@@ -522,6 +523,9 @@ async fn git_clone(
         tracing::info!(dest = %dest.display(), "run-substrate: clone already present; reusing");
         return Ok(());
     }
+    if let Some(git_ref) = git_ref.filter(|value| is_full_commit_sha(value)) {
+        return git_fetch_commit(url, git_ref, dest, git_entries, token_file).await;
+    }
     let mut command = Command::new("git");
     command
         .args(git_clone_args(url, git_ref, dest))
@@ -556,6 +560,104 @@ async fn git_clone(
     Ok(())
 }
 
+async fn git_fetch_commit(
+    url: &str,
+    sha: &str,
+    dest: &Path,
+    git_entries: &[GitConfigEntry],
+    token_file: &Path,
+) -> Result<(), String> {
+    for (args, current_dir, context) in [
+        (
+            vec![
+                OsString::from("init"),
+                OsString::from("--initial-branch=fkst-detached"),
+                dest.as_os_str().to_owned(),
+            ],
+            None,
+            "init commit checkout",
+        ),
+        (
+            vec![
+                OsString::from("remote"),
+                OsString::from("add"),
+                OsString::from("origin"),
+                OsString::from(url),
+            ],
+            Some(dest),
+            "add commit checkout remote",
+        ),
+        (
+            vec![
+                OsString::from("fetch"),
+                OsString::from("--depth"),
+                OsString::from("1"),
+                OsString::from("origin"),
+                OsString::from(sha),
+            ],
+            Some(dest),
+            "fetch commit checkout sha",
+        ),
+        (
+            vec![
+                OsString::from("checkout"),
+                OsString::from("--detach"),
+                OsString::from(sha),
+            ],
+            Some(dest),
+            "checkout commit sha",
+        ),
+    ] {
+        run_git_with_auth(args, current_dir, git_entries, token_file, context).await?;
+    }
+    tracing::info!(url = %url, sha = %sha, dest = %dest.display(), "run-substrate: fetched commit checkout");
+    Ok(())
+}
+
+async fn run_git_with_auth(
+    args: Vec<OsString>,
+    current_dir: Option<&Path>,
+    git_entries: &[GitConfigEntry],
+    token_file: &Path,
+    context: &str,
+) -> Result<(), String> {
+    let mut command = Command::new("git");
+    command
+        .args(&args)
+        .env(TOKEN_FILE_ENV, token_file)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(current_dir) = current_dir {
+        command.current_dir(current_dir);
+    }
+    command.env("GIT_CONFIG_COUNT", git_entries.len().to_string());
+    for (i, entry) in git_entries.iter().enumerate() {
+        command.env(format!("GIT_CONFIG_KEY_{i}"), &entry.key);
+        command.env(format!("GIT_CONFIG_VALUE_{i}"), &entry.value);
+    }
+
+    let output = command
+        .output()
+        .await
+        .map_err(|error| format!("git {context}: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::error!(
+            context,
+            code = ?output.status.code(),
+            stderr = %stderr,
+            "run-substrate: git commit checkout step failed"
+        );
+        return Err(format!(
+            "git {context} failed (code {:?})",
+            output.status.code()
+        ));
+    }
+    Ok(())
+}
+
 /// Fail closed before reusing a restart-persistent checkout. The expected URL is
 /// token-free and was constructed by the driver; actual remote text is never
 /// logged because a corrupted checkout could contain credentials in its URL.
@@ -582,6 +684,18 @@ async fn validate_existing_clone(
     let Some(git_ref) = git_ref else {
         return Ok(());
     };
+    if is_full_commit_sha(git_ref) {
+        let head = git_output(dest, &["rev-parse", "HEAD^{commit}"])
+            .await
+            .map_err(|_| format!("existing checkout {} has no valid HEAD", dest.display()))?;
+        if head.trim().eq_ignore_ascii_case(git_ref) {
+            return Ok(());
+        }
+        return Err(format!(
+            "existing checkout {} is not on the expected commit",
+            dest.display()
+        ));
+    }
     if let Ok(branch) = git_output(dest, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await {
         if branch.trim() == git_ref {
             return Ok(());
@@ -851,6 +965,52 @@ mod tests {
         dir
     }
 
+    fn init_repo_with_commit() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(dir.path())
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        std::fs::write(dir.path().join("README.md"), "hello\n").expect("write fixture");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["add", "README.md"])
+            .status()
+            .expect("git add");
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args([
+                "-c",
+                "user.name=fkst-test",
+                "-c",
+                "user.email=fkst-test@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "fixture",
+            ])
+            .status()
+            .expect("git commit");
+        assert!(status.success());
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse");
+        assert!(output.status.success());
+        let sha = String::from_utf8(output.stdout)
+            .expect("sha utf8")
+            .trim()
+            .to_string();
+        (dir, sha)
+    }
+
     #[test]
     fn clone_args_select_one_branch_when_present() {
         assert_eq!(
@@ -913,6 +1073,23 @@ mod tests {
             .is_err(),
             "a checkout on the wrong branch must not be reused"
         );
+    }
+
+    #[tokio::test]
+    async fn commit_sha_package_checkout_fetches_and_reuses_detached_head() {
+        let (source, sha) = init_repo_with_commit();
+        let runtime = tempfile::tempdir().expect("runtime");
+        let checkout = runtime.path().join("pkg");
+        let token_file = runtime.path().join("token");
+        std::fs::write(&token_file, "ghs_test").expect("token");
+        let url = source.path().to_string_lossy().to_string();
+
+        git_fetch_commit(&url, &sha, &checkout, &[], &token_file)
+            .await
+            .expect("commit checkout fetches by SHA");
+        validate_existing_clone(&url, Some(&sha), &checkout)
+            .await
+            .expect("detached SHA checkout is reusable");
     }
 
     #[test]

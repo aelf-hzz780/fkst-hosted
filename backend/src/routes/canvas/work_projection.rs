@@ -13,8 +13,12 @@ use crate::error::AppError;
 use crate::reconcile::desired::SessionRegistration;
 use crate::reconcile::effective_packages::resolve_effective_packages;
 use crate::reconcile::github_contents::{
-    validate_public_metadata_repo_pass_budget, GitHubContentsCache, GitHubContentsReader,
+    count_out_of_scope_metadata_refs, validate_public_metadata_repo_pass_budget,
+    GitHubContentsCache, GitHubContentsReader, PublicMetadataGovernor,
 };
+use crate::reconcile::routing::{route_work_issue, WorkRouting};
+use crate::reconcile::work_authz::is_work_author_allowed_with_bot;
+use crate::reconcile::work_issue_snapshot::MAX_UNIQUE_WORK_LABELS_PER_REPO_PASS;
 use crate::reconcile::work_labels::{
     apply_work_label_namespace, resolve_work_label_sets, WorkLabelSets,
 };
@@ -34,7 +38,15 @@ pub(super) struct WorkProjection {
 
 pub(super) struct WorkMetadataReads<'a> {
     pub contents_cache: GitHubContentsCache,
+    pub public_metadata_governor: PublicMetadataGovernor,
     pub public_read_token: Option<&'a SecretString>,
+}
+
+pub(super) struct WorkProjectionContext<'a> {
+    pub work_label_namespace: Option<&'a str>,
+    pub metadata_reads: WorkMetadataReads<'a>,
+    pub access_policy: &'a crate::access_policy::AccessPolicy,
+    pub github_bot_login: Option<&'a str>,
 }
 
 /// Resolve every registration's effective labels, fetch each distinct label's issues
@@ -45,11 +57,21 @@ pub(super) async fn work_issues_by_session(
     owner: &str,
     repo: &str,
     regs: &mut [SessionRegistration],
-    work_label_namespace: Option<&str>,
-    metadata_reads: WorkMetadataReads<'_>,
+    context: WorkProjectionContext<'_>,
 ) -> Result<WorkProjection, AppError> {
+    let WorkProjectionContext {
+        work_label_namespace,
+        metadata_reads,
+        access_policy,
+        github_bot_login,
+    } = context;
+    let manifest_public_metadata_nodes = count_out_of_scope_metadata_refs(
+        regs.iter().flat_map(|reg| reg.def.manifest_refs.iter()),
+        owner,
+        repo,
+    );
     validate_public_metadata_repo_pass_budget(
-        regs.len(),
+        manifest_public_metadata_nodes,
         metadata_reads.public_read_token.is_some(),
     )
     .map_err(|reason| {
@@ -65,6 +87,7 @@ pub(super) async fn work_issues_by_session(
         Some(metadata_reads.contents_cache),
     )
     .with_public_read_token(metadata_reads.public_read_token)
+    .with_public_metadata_governor(metadata_reads.public_metadata_governor.clone())
     .with_authenticated_read_cache(false);
     let effective = resolve_effective_packages(&mut contents_reader, regs).await;
     if let Some(reason) = effective.deferred {
@@ -92,6 +115,23 @@ pub(super) async fn work_issues_by_session(
         reg.effective_packages = packages.clone();
         resolved_regs.push(reg.clone());
     }
+
+    let package_public_metadata_nodes = count_out_of_scope_metadata_refs(
+        resolved_regs
+            .iter()
+            .flat_map(|reg| reg.effective_packages.iter()),
+        owner,
+        repo,
+    );
+    validate_public_metadata_repo_pass_budget(
+        package_public_metadata_nodes,
+        metadata_reads.public_read_token.is_some(),
+    )
+    .map_err(|reason| {
+        AppError::Unavailable(format!(
+            "github public package metadata admission rejected before HTTP: {reason}"
+        ))
+    })?;
 
     let WorkLabelSets {
         by_session: logical_labels_by_session,
@@ -140,15 +180,8 @@ pub(super) async fn work_issues_by_session(
         }
     }
 
-    // Several sessions can share package configuration, and one issue can carry
-    // more than one effective label. Fetch the repo issue snapshot once, then
-    // filter locally; this avoids spending one GitHub request per work label.
-    let has_any_work_label = labels_by_session.values().any(|labels| !labels.is_empty());
-    let repo_issues = if has_any_work_label {
-        gh.issues_all(token, owner, repo, "all").await?
-    } else {
-        Vec::new()
-    };
+    let repo_issues =
+        canvas_work_issues_by_label(gh, token, owner, repo, &labels_by_session).await?;
 
     let mut projected = HashMap::new();
     for reg in effective_regs {
@@ -156,7 +189,18 @@ pub(super) async fn work_issues_by_session(
         let mut issues = Vec::new();
         if let Some(labels) = labels_by_session.get(&reg.session_id) {
             for issue in &repo_issues {
-                if issue_matches_any_label(issue, labels) && seen.insert(issue.summary.number) {
+                let metadata = issue.summary.metadata();
+                if issue_matches_any_label(issue, labels)
+                    && route_work_issue(&metadata, &reg.creator_login) == WorkRouting::Routed
+                    && is_work_author_allowed_with_bot(
+                        &reg,
+                        access_policy,
+                        metadata.user_id,
+                        &metadata.user_login,
+                        github_bot_login,
+                    )
+                    && seen.insert(issue.summary.number)
+                {
                     issues.push(issue.clone());
                 }
             }
@@ -170,6 +214,44 @@ pub(super) async fn work_issues_by_session(
         issues_by_session: projected,
         labels_by_session,
     })
+}
+
+async fn canvas_work_issues_by_label(
+    gh: &DashboardGithub,
+    token: &SecretString,
+    owner: &str,
+    repo: &str,
+    labels_by_session: &HashMap<String, Vec<String>>,
+) -> Result<Vec<IssueWithMeta>, AppError> {
+    let mut labels = Vec::new();
+    let mut seen_labels = HashSet::new();
+    for label in labels_by_session.values().flat_map(|labels| labels.iter()) {
+        let folded = label.to_ascii_lowercase();
+        if seen_labels.insert(folded) {
+            labels.push(label.clone());
+        }
+    }
+    labels.sort();
+    if labels.is_empty() {
+        return Ok(Vec::new());
+    }
+    if labels.len() > MAX_UNIQUE_WORK_LABELS_PER_REPO_PASS {
+        return Err(AppError::Unavailable(format!(
+            "canvas work projection has {} unique work labels, exceeding the maximum of {MAX_UNIQUE_WORK_LABELS_PER_REPO_PASS}",
+            labels.len()
+        )));
+    }
+
+    let mut issues = Vec::new();
+    let mut seen_issues = HashSet::new();
+    for label in labels {
+        for issue in gh.issues_by_label_all(token, owner, repo, &label).await? {
+            if seen_issues.insert(issue.summary.number) {
+                issues.push(issue);
+            }
+        }
+    }
+    Ok(issues)
 }
 
 fn issue_matches_any_label(issue: &IssueWithMeta, labels: &[String]) -> bool {

@@ -250,6 +250,7 @@ async fn main() -> ExitCode {
     let disposable_environments =
         fkst_control_plane::disposable_environment::DisposableEnvironmentRegistry::new();
     let contents_cache = fkst_control_plane::reconcile::new_github_contents_cache();
+    let public_metadata_governor = fkst_control_plane::reconcile::new_public_metadata_governor();
 
     // The chrono-storage client the log-download endpoint mints presigned GET URLs
     // with. Built from the already-parsed + validated `config.storage` (None when
@@ -296,6 +297,7 @@ async fn main() -> ExitCode {
                         initialized_env_store: initialized_env_store.clone(),
                         disposable_environments: disposable_environments.clone(),
                         contents_cache: contents_cache.clone(),
+                        public_metadata_governor: public_metadata_governor.clone(),
                     },
                 )
                 .await
@@ -332,6 +334,7 @@ async fn main() -> ExitCode {
         log_registry,
         log_bundle_cache: fkst_control_plane::log_bundle_cache::LogBundleCache::new(),
         contents_cache,
+        public_metadata_governor,
         disposable_environments,
         // Filled by `build_router` with the router it returns, so chat tools can
         // dispatch through it (see `AppState::self_router`).
@@ -522,6 +525,7 @@ struct ReconcilerRuntimeDeps {
     disposable_environments:
         fkst_control_plane::disposable_environment::DisposableEnvironmentRegistry,
     contents_cache: fkst_control_plane::reconcile::GitHubContentsCache,
+    public_metadata_governor: fkst_control_plane::reconcile::PublicMetadataGovernor,
 }
 
 async fn spawn_reconciler(
@@ -536,6 +540,7 @@ async fn spawn_reconciler(
         initialized_env_store,
         disposable_environments,
         contents_cache,
+        public_metadata_governor,
     } = deps;
     let Some(github) = github_app else {
         tracing::warn!("pod dispatch on but github app not configured; reconciler not started");
@@ -594,6 +599,7 @@ async fn spawn_reconciler(
         log_registry,
         disposable_environments,
         contents_cache,
+        public_metadata_governor,
         routing: None,
     };
     let dispatcher = ReconcileDispatcher::new();
@@ -680,6 +686,7 @@ struct ReconcileWorkerFactory {
     disposable_environments:
         fkst_control_plane::disposable_environment::DisposableEnvironmentRegistry,
     contents_cache: fkst_control_plane::reconcile::GitHubContentsCache,
+    public_metadata_governor: fkst_control_plane::reconcile::PublicMetadataGovernor,
     routing: Option<fkst_control_plane::leader_routing::LeaderServiceRouter>,
 }
 
@@ -695,6 +702,7 @@ impl ReconcileWorkerFactory {
             active_repos: fkst_control_plane::reconcile::new_active_repos(),
             ensured_templates: fkst_control_plane::reconcile::new_ensured_templates(),
             contents_cache: self.contents_cache.clone(),
+            public_metadata_governor: self.public_metadata_governor.clone(),
             log_registry: self.log_registry.clone(),
             disposable_environments: self.disposable_environments.clone(),
         }

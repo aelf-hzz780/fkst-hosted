@@ -32,7 +32,9 @@ use crate::github_app::GithubAppError;
 use crate::github_identity::GithubUser;
 use crate::routes::canvas::parse_trigger_registration;
 use crate::routes::canvas::sessions::{devloop_prs, resolve_visible_repo, validate_repo_segment};
-use crate::routes::canvas::work_projection::{work_issues_by_session, WorkMetadataReads};
+use crate::routes::canvas::work_projection::{
+    work_issues_by_session, WorkMetadataReads, WorkProjectionContext,
+};
 use crate::routes::dashboard::{bearer_token, DashboardGithub};
 use crate::state::AppState;
 
@@ -180,10 +182,15 @@ pub(super) async fn session_outcomes(
                 &owner,
                 &name,
                 std::slice::from_mut(&mut reg),
-                state.config.reconcile.work_label_namespace.as_deref(),
-                WorkMetadataReads {
-                    contents_cache: state.contents_cache.clone(),
-                    public_read_token: state.config.github_public_read_token.as_ref(),
+                WorkProjectionContext {
+                    work_label_namespace: state.config.reconcile.work_label_namespace.as_deref(),
+                    metadata_reads: WorkMetadataReads {
+                        contents_cache: state.contents_cache.clone(),
+                        public_metadata_governor: state.public_metadata_governor.clone(),
+                        public_read_token: state.config.github_public_read_token.as_ref(),
+                    },
+                    access_policy: &state.config.access,
+                    github_bot_login: state.config.reconcile.github_bot_login.as_deref(),
                 },
             )
             .await?;

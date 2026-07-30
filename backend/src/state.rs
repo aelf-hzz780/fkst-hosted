@@ -7,7 +7,7 @@ use crate::disposable_environment::DisposableEnvironmentRegistry;
 use crate::github_app::GithubAppTokens;
 use crate::log_access::LogAccessRegistry;
 use crate::log_bundle_cache::LogBundleCache;
-use crate::reconcile::{GitHubContentsCache, ReconcileDispatcher};
+use crate::reconcile::{GitHubContentsCache, PublicMetadataGovernor, ReconcileDispatcher};
 use crate::recovery::RecoveryMonitor;
 use crate::session_backend::SessionBackend;
 use crate::storage::ChronoStorageClient;
@@ -64,6 +64,11 @@ pub struct AppState {
     /// request-time projections do not repeatedly consume anonymous public-read
     /// quota when a package repo sits outside the current user's credential scope.
     pub contents_cache: GitHubContentsCache,
+    /// Process-wide public package metadata request governor. All public-read-token
+    /// fallbacks share it so dashboard/canvas, work-item mutation, manifest expansion,
+    /// work-label discovery, and spawn reachability cannot each reset their own
+    /// provider quota budget.
+    pub public_metadata_governor: PublicMetadataGovernor,
     /// Private, process-local create-request handoff for disposable session
     /// environments. Shared with the active reconciler; never exposed by a read
     /// route or backed by durable storage.

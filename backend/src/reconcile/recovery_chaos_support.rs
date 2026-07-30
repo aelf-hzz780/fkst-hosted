@@ -508,6 +508,7 @@ impl ChaosHarness {
             active_repos: new_active_repos(),
             ensured_templates: new_ensured_templates(),
             contents_cache: crate::reconcile::new_github_contents_cache(),
+            public_metadata_governor: crate::reconcile::new_public_metadata_governor(),
             log_registry: LogAccessRegistry::new(),
             disposable_environments: Default::default(),
         }

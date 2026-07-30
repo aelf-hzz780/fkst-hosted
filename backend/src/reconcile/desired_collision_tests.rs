@@ -92,6 +92,22 @@ fn creator_login_match_is_ascii_case_insensitive() {
 }
 
 #[test]
+fn github_label_identity_is_ascii_case_insensitive() {
+    let regs = vec![
+        reg_for_creator("s1", 1, "alice"),
+        reg_for_creator("s2", 2, "alice"),
+    ];
+    let work = work_labels(&[("s1", &["Foo"]), ("s2", &["foo"])]);
+    assert_eq!(
+        detect_work_label_collisions(&regs, &work),
+        vec![(
+            2,
+            "work label 'foo' collides with your active session #1".to_string()
+        )],
+    );
+}
+
+#[test]
 fn epic_scenario_a_xy_then_a_yz_rejected_b_yz_registers() {
     let regs = vec![
         reg_for_creator("a-xy", 1, "alice"),

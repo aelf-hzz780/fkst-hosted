@@ -206,7 +206,10 @@ pub fn new_ensured_templates() -> EnsuredTemplates {
     std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-pub use github_contents::{new_github_contents_cache, GitHubContentsCache};
+pub use github_contents::{
+    new_github_contents_cache, new_public_metadata_governor, GitHubContentsCache,
+    PublicMetadataGovernor,
+};
 
 /// A clonable handle for enqueuing repositories onto the reconcile queue. The
 /// webhook (PR6), the sweep, and the full-resync all push `RepoKey`s through this;

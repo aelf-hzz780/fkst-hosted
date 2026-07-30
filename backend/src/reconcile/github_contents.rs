@@ -6,7 +6,7 @@
 //! path cannot silently turn a GitHub transient/rate-limit into a durable invalid
 //! trigger or an orphaned live session.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,9 +18,9 @@ use serde::Deserialize;
 
 use crate::goals::trigger_parse::PackageRef;
 use crate::package_identity::{
-    validate_canonical_path_segments, validate_github_repo_segment, MAX_EFFECTIVE_PACKAGES,
-    MAX_MANIFEST_REFS, MAX_PACKAGE_GIT_REF_BYTES, MAX_PACKAGE_PATH_BYTES, MAX_PACKAGE_WORKSPACES,
-    MAX_WORK_LABEL_NODES,
+    is_full_commit_sha, validate_canonical_path_segments, validate_github_repo_segment,
+    PackageRefId, MAX_EFFECTIVE_PACKAGES, MAX_MANIFEST_REFS, MAX_PACKAGE_GIT_REF_BYTES,
+    MAX_PACKAGE_PATH_BYTES, MAX_PACKAGE_WORKSPACES, MAX_WORK_LABEL_NODES,
 };
 
 const USER_AGENT_VALUE: &str = "fkst-hosted-api";
@@ -40,27 +40,80 @@ const ERROR_CACHE_ENTRY_BYTES: usize = 256;
 const MAX_IN_FLIGHT_REQUESTS: usize = 128;
 const ANONYMOUS_REQUESTS_PER_WINDOW: usize = 60;
 const ANONYMOUS_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60 * 60);
+const PUBLIC_METADATA_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_ANONYMOUS_FALLBACK_BUDGET: usize =
     MAX_MANIFEST_REFS + MAX_EFFECTIVE_PACKAGES + MAX_WORK_LABEL_NODES + MAX_PACKAGE_WORKSPACES;
-pub const PUBLIC_METADATA_REQUESTS_PER_NODE: usize = 5;
+pub const PUBLIC_METADATA_REQUESTS_PER_NODE: usize = 8;
 pub const PUBLIC_METADATA_REQUEST_BUDGET_PER_REPO_PASS: usize = 4_000;
 pub const MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS: usize =
     PUBLIC_METADATA_REQUEST_BUDGET_PER_REPO_PASS / PUBLIC_METADATA_REQUESTS_PER_NODE;
 
 pub fn validate_public_metadata_repo_pass_budget(
-    session_count: usize,
+    public_metadata_node_count: usize,
     public_read_token_configured: bool,
 ) -> Result<(), String> {
-    if !public_read_token_configured || session_count == 0 {
+    if !public_read_token_configured || public_metadata_node_count == 0 {
         return Ok(());
     }
-    let worst_case_nodes = session_count.saturating_mul(MAX_WORK_LABEL_NODES);
-    if worst_case_nodes > MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS {
+    if public_metadata_node_count > MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS {
         return Err(format!(
-            "{session_count} active sessions can require {worst_case_nodes} public metadata nodes, exceeding the per-pass admission cap of {MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS} nodes ({PUBLIC_METADATA_REQUEST_BUDGET_PER_REPO_PASS} reserved public-token requests / {PUBLIC_METADATA_REQUESTS_PER_NODE} requests per node)"
+            "{public_metadata_node_count} public metadata nodes exceed the per-pass admission cap of {MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS} nodes ({PUBLIC_METADATA_REQUEST_BUDGET_PER_REPO_PASS} reserved public-token requests / {PUBLIC_METADATA_REQUESTS_PER_NODE} requests per node)"
         ));
     }
     Ok(())
+}
+
+pub fn count_out_of_scope_metadata_refs<'a>(
+    refs: impl IntoIterator<Item = &'a PackageRef>,
+    owner: &str,
+    repo: &str,
+) -> usize {
+    refs.into_iter()
+        .filter(|r| !r.owner.eq_ignore_ascii_case(owner) || !r.repo.eq_ignore_ascii_case(repo))
+        .map(|r| PackageRefId::new(&r.owner, &r.repo, &r.git_ref, &r.path))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+#[derive(Clone, Debug)]
+pub struct PublicMetadataGovernor(Arc<Mutex<PublicMetadataGovernorState>>);
+
+#[derive(Debug)]
+struct PublicMetadataGovernorState {
+    window_start: Instant,
+    used: usize,
+    budget: usize,
+}
+
+impl PublicMetadataGovernor {
+    pub fn new(budget: usize) -> Self {
+        Self(Arc::new(Mutex::new(PublicMetadataGovernorState {
+            window_start: Instant::now(),
+            used: 0,
+            budget,
+        })))
+    }
+
+    fn reserve(&self) -> Result<(), ContentsError> {
+        let now = Instant::now();
+        let mut guard = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        if now.duration_since(guard.window_start) >= PUBLIC_METADATA_RATE_LIMIT_WINDOW {
+            guard.window_start = now;
+            guard.used = 0;
+        }
+        if guard.used >= guard.budget {
+            let reset_at = guard.window_start + PUBLIC_METADATA_RATE_LIMIT_WINDOW;
+            return Err(ContentsError::RateLimited {
+                retry_after_secs: seconds_until(now, reset_at),
+            });
+        }
+        guard.used += 1;
+        Ok(())
+    }
+}
+
+pub fn new_public_metadata_governor() -> PublicMetadataGovernor {
+    PublicMetadataGovernor::new(PUBLIC_METADATA_REQUEST_BUDGET_PER_REPO_PASS)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -333,6 +386,11 @@ struct GitReferenceObject {
     kind: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GitCommitResponse {
+    sha: String,
+}
+
 /// Scope-aware GitHub contents reader. `credential_scope` names the repo covered
 /// by the provided token. A 404 for that repo is authoritative and will not be
 /// retried anonymously; a scoped 401/403 is treated as temporarily
@@ -348,6 +406,8 @@ pub struct GitHubContentsReader<'a> {
     cache: Option<GitHubContentsCache>,
     cache_authenticated_reads: bool,
     anonymous_fallback_budget: usize,
+    public_metadata_request_budget: usize,
+    public_metadata_governor: Option<PublicMetadataGovernor>,
 }
 
 impl<'a> GitHubContentsReader<'a> {
@@ -367,6 +427,8 @@ impl<'a> GitHubContentsReader<'a> {
             cache,
             cache_authenticated_reads: true,
             anonymous_fallback_budget: DEFAULT_ANONYMOUS_FALLBACK_BUDGET,
+            public_metadata_request_budget: PUBLIC_METADATA_REQUEST_BUDGET_PER_REPO_PASS,
+            public_metadata_governor: None,
         }
     }
 
@@ -385,6 +447,16 @@ impl<'a> GitHubContentsReader<'a> {
     /// metadata before falling back to anonymous public reads.
     pub fn with_public_read_token(mut self, token: Option<&'a SecretString>) -> Self {
         self.public_read_token = token;
+        self
+    }
+
+    pub fn with_public_metadata_request_budget(mut self, budget: usize) -> Self {
+        self.public_metadata_request_budget = budget;
+        self
+    }
+
+    pub fn with_public_metadata_governor(mut self, governor: PublicMetadataGovernor) -> Self {
+        self.public_metadata_governor = Some(governor);
         self
     }
 
@@ -495,34 +567,42 @@ impl<'a> GitHubContentsReader<'a> {
         }
         let _fetch_guard = self.begin_cached_fetch(bucket.clone(), &object_ref, path, accept)?;
 
+        self.reserve_public_metadata_request()?;
         let response = self
             .send_contents_request(&object_ref, path, accept, Some(token))
             .await?;
         let status = response.status();
-        let result = if status.is_success() {
+        let (result, cacheable) = if status.is_success() {
             match response_body(response).await {
                 Ok(body) => match self.ensure_public_repo_visible(r, token).await {
                     Ok(post_proof) if post_proof.repository_id == pre_proof.repository_id => {
                         match self.resolve_public_commit(r, token).await {
-                            Ok(post_commit_sha) if post_commit_sha == commit_sha => Ok(body),
-                            Ok(_) => Err(ContentsError::AuthUnavailable),
-                            Err(error) => Err(error),
+                            Ok(post_commit_sha) if post_commit_sha == commit_sha => {
+                                (Ok(body), true)
+                            }
+                            Ok(_) => (Err(ContentsError::AuthUnavailable), false),
+                            Err(error) => (Err(error), false),
                         }
                     }
-                    Ok(_) => Err(ContentsError::AccessDenied),
-                    Err(error) => Err(error),
+                    Ok(_) => (Err(ContentsError::AuthUnavailable), false),
+                    Err(error) => (Err(error), false),
                 },
-                Err(error) => Err(error),
+                Err(error) => (Err(error), true),
             }
         } else {
-            Err(classify_non_success_response(response, true).await)
+            (
+                Err(classify_non_success_response(response, true).await),
+                true,
+            )
         };
-        self.put_cached(bucket, &object_ref, path, accept, result.clone());
+        if cacheable {
+            self.put_cached(bucket, &object_ref, path, accept, result.clone());
+        }
         result
     }
 
     async fn ensure_public_repo_visible(
-        &self,
+        &mut self,
         r: &PackageRef,
         token: &SecretString,
     ) -> Result<PublicRepoProof, ContentsError> {
@@ -531,6 +611,7 @@ impl<'a> GitHubContentsReader<'a> {
             return Err(error);
         }
 
+        self.reserve_public_metadata_request()?;
         let response = self.send_repo_metadata_request(r, token).await?;
         let status = response.status();
         let result = if status.is_success() {
@@ -547,26 +628,93 @@ impl<'a> GitHubContentsReader<'a> {
     }
 
     async fn resolve_public_commit(
-        &self,
+        &mut self,
         r: &PackageRef,
         token: &SecretString,
     ) -> Result<String, ContentsError> {
-        if is_full_commit_sha(&r.git_ref) {
-            return Ok(r.git_ref.to_ascii_lowercase());
+        if is_hex_commit_prefix(&r.git_ref) {
+            return self.resolve_public_commitish(r, &r.git_ref).await;
         }
-        match self.send_git_ref_request(r, token, "heads").await {
-            Ok(response) if response.status().is_success() => {
-                return parse_git_ref_commit(response).await;
+        match public_ref_lookup(&r.git_ref)? {
+            PublicRefLookup::Branch(branch) => {
+                self.resolve_public_named_ref(r, token, "heads", &branch)
+                    .await
             }
-            Ok(response) if response.status() == StatusCode::NOT_FOUND => {}
-            Ok(response) => return Err(classify_non_success_response(response, true).await),
-            Err(error) => return Err(error),
+            PublicRefLookup::Tag(tag) => {
+                self.resolve_public_named_ref(r, token, "tags", &tag).await
+            }
+            PublicRefLookup::BranchOrTag(name) => {
+                match self
+                    .resolve_public_named_ref(r, token, "heads", &name)
+                    .await
+                {
+                    Ok(commit) => Ok(commit),
+                    Err(ContentsError::NotFound) => {
+                        self.resolve_public_named_ref(r, token, "tags", &name).await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
         }
-        let response = self.send_git_ref_request(r, token, "tags").await?;
+    }
+
+    async fn resolve_public_named_ref(
+        &mut self,
+        r: &PackageRef,
+        token: &SecretString,
+        namespace: &str,
+        git_ref: &str,
+    ) -> Result<String, ContentsError> {
+        self.reserve_public_metadata_request()?;
+        let response = self
+            .send_git_ref_request_for(r, token, namespace, git_ref)
+            .await?;
         if response.status().is_success() {
-            return parse_git_ref_commit(response).await;
+            return self.parse_public_git_ref_target(r, token, response).await;
         }
         Err(classify_non_success_response(response, true).await)
+    }
+
+    async fn parse_public_git_ref_target(
+        &mut self,
+        r: &PackageRef,
+        token: &SecretString,
+        response: reqwest::Response,
+    ) -> Result<String, ContentsError> {
+        match parse_git_ref_target(response).await? {
+            GitObjectTarget::Commit(sha) => Ok(sha),
+            GitObjectTarget::Tag(tag_sha) => {
+                self.reserve_public_metadata_request()?;
+                let response = self.send_git_tag_request(r, &tag_sha, token).await?;
+                if response.status().is_success() {
+                    return parse_git_tag_commit(response).await;
+                }
+                Err(classify_non_success_response(response, true).await)
+            }
+        }
+    }
+
+    async fn resolve_public_commitish(
+        &self,
+        r: &PackageRef,
+        commitish: &str,
+    ) -> Result<String, ContentsError> {
+        let response = self.send_commit_metadata_request(r, commitish).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(classify_non_success_response(response, false).await);
+        }
+        let body = response_body(response).await?;
+        let parsed: GitCommitResponse = serde_json::from_str(&body).map_err(|_| {
+            ContentsError::InvalidBody("github commit response is not valid JSON".to_string())
+        })?;
+        if is_full_commit_sha(&parsed.sha) {
+            Ok(parsed.sha.to_ascii_lowercase())
+        } else {
+            Err(ContentsError::InvalidBody(
+                "github commit response SHA is not a full commit SHA".to_string(),
+            ))
+        }
     }
 
     async fn read_anonymous(
@@ -665,13 +813,14 @@ impl<'a> GitHubContentsReader<'a> {
             })
     }
 
-    async fn send_git_ref_request(
+    async fn send_git_ref_request_for(
         &self,
         r: &PackageRef,
         token: &SecretString,
         namespace: &str,
+        git_ref: &str,
     ) -> Result<reqwest::Response, ContentsError> {
-        let url = git_ref_url(&self.api_base, r, namespace)?;
+        let url = git_ref_url(&self.api_base, r, namespace, git_ref)?;
         self.http
             .get(url)
             .header(ACCEPT, json_accept_header())
@@ -683,6 +832,57 @@ impl<'a> GitHubContentsReader<'a> {
                 tracing::warn!(error = %err, "github git-ref request transport error");
                 ContentsError::Transient("transport error".to_string())
             })
+    }
+
+    async fn send_git_tag_request(
+        &self,
+        r: &PackageRef,
+        tag_sha: &str,
+        token: &SecretString,
+    ) -> Result<reqwest::Response, ContentsError> {
+        let url = git_tag_url(&self.api_base, r, tag_sha)?;
+        self.http
+            .get(url)
+            .header(ACCEPT, json_accept_header())
+            .header(USER_AGENT, USER_AGENT_VALUE)
+            .bearer_auth(token.expose_secret())
+            .send()
+            .await
+            .map_err(|err| {
+                tracing::warn!(error = %err, "github git tag request transport error");
+                ContentsError::Transient("transport error".to_string())
+            })
+    }
+
+    async fn send_commit_metadata_request(
+        &self,
+        r: &PackageRef,
+        sha: &str,
+    ) -> Result<reqwest::Response, ContentsError> {
+        let url = commit_url(&self.api_base, r, sha)?;
+        self.http
+            .get(url)
+            .header(ACCEPT, json_accept_header())
+            .header(USER_AGENT, USER_AGENT_VALUE)
+            .send()
+            .await
+            .map_err(|err| {
+                tracing::warn!(error = %err, "github commit metadata request transport error");
+                ContentsError::Transient("transport error".to_string())
+            })
+    }
+
+    fn reserve_public_metadata_request(&mut self) -> Result<(), ContentsError> {
+        if let Some(governor) = &self.public_metadata_governor {
+            return governor.reserve();
+        }
+        if self.public_metadata_request_budget == 0 {
+            return Err(ContentsError::Transient(format!(
+                "github public package metadata request budget exhausted after {PUBLIC_METADATA_REQUEST_BUDGET_PER_REPO_PASS} reserved public-token requests"
+            )));
+        }
+        self.public_metadata_request_budget -= 1;
+        Ok(())
     }
 
     fn get_cached(
@@ -987,27 +1187,86 @@ fn parse_public_visibility_proof(body: String) -> Result<PublicRepoProof, Conten
     }
 }
 
-async fn parse_git_ref_commit(response: reqwest::Response) -> Result<String, ContentsError> {
+enum GitObjectTarget {
+    Commit(String),
+    Tag(String),
+}
+
+enum PublicRefLookup {
+    Branch(String),
+    Tag(String),
+    BranchOrTag(String),
+}
+
+fn public_ref_lookup(git_ref: &str) -> Result<PublicRefLookup, ContentsError> {
+    if let Some(branch) = git_ref.strip_prefix("refs/heads/") {
+        if branch.is_empty() {
+            return Err(ContentsError::InvalidBody(
+                "github ref namespace refs/heads/ requires a branch name".to_string(),
+            ));
+        }
+        return Ok(PublicRefLookup::Branch(branch.to_string()));
+    }
+    if let Some(tag) = git_ref.strip_prefix("refs/tags/") {
+        if tag.is_empty() {
+            return Err(ContentsError::InvalidBody(
+                "github ref namespace refs/tags/ requires a tag name".to_string(),
+            ));
+        }
+        return Ok(PublicRefLookup::Tag(tag.to_string()));
+    }
+    if git_ref.starts_with("refs/") {
+        return Err(ContentsError::InvalidBody(
+            "github ref namespace must be refs/heads/ or refs/tags/".to_string(),
+        ));
+    }
+    Ok(PublicRefLookup::BranchOrTag(git_ref.to_string()))
+}
+
+fn is_hex_commit_prefix(value: &str) -> bool {
+    (7..=40).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+async fn parse_git_ref_target(
+    response: reqwest::Response,
+) -> Result<GitObjectTarget, ContentsError> {
     let body = response_body(response).await?;
     let parsed: GitReferenceResponse = serde_json::from_str(&body).map_err(|_| {
         ContentsError::InvalidBody("github git ref response is not valid JSON".to_string())
     })?;
+    if !is_full_commit_sha(&parsed.object.sha) {
+        return Err(ContentsError::InvalidBody(
+            "github git ref response object SHA is not a full SHA".to_string(),
+        ));
+    }
+    let sha = parsed.object.sha.to_ascii_lowercase();
+    match parsed.object.kind.as_str() {
+        "commit" => Ok(GitObjectTarget::Commit(sha)),
+        "tag" => Ok(GitObjectTarget::Tag(sha)),
+        _ => Err(ContentsError::InvalidBody(format!(
+            "github git ref resolved to unsupported object type {:?}",
+            parsed.object.kind
+        ))),
+    }
+}
+
+async fn parse_git_tag_commit(response: reqwest::Response) -> Result<String, ContentsError> {
+    let body = response_body(response).await?;
+    let parsed: GitReferenceResponse = serde_json::from_str(&body).map_err(|_| {
+        ContentsError::InvalidBody("github git tag response is not valid JSON".to_string())
+    })?;
     if parsed.object.kind != "commit" {
         return Err(ContentsError::InvalidBody(format!(
-            "github git ref resolved to unsupported object type {:?}",
+            "github git tag resolved to unsupported object type {:?}",
             parsed.object.kind
         )));
     }
     if !is_full_commit_sha(&parsed.object.sha) {
         return Err(ContentsError::InvalidBody(
-            "github git ref response object SHA is not a full commit SHA".to_string(),
+            "github git tag response object SHA is not a full commit SHA".to_string(),
         ));
     }
     Ok(parsed.object.sha.to_ascii_lowercase())
-}
-
-fn is_full_commit_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn seconds_until(now: Instant, until: Instant) -> u64 {
@@ -1169,6 +1428,33 @@ fn validate_ref_for_contents(r: &PackageRef, path: &str) -> Result<(), ContentsE
     Ok(())
 }
 
+fn validate_git_ref_name(git_ref: &str) -> Result<(), ContentsError> {
+    if git_ref.is_empty() {
+        return Err(ContentsError::InvalidBody(
+            "unsafe github ref name: must not be empty".to_string(),
+        ));
+    }
+    if git_ref.len() > MAX_PACKAGE_GIT_REF_BYTES {
+        return Err(ContentsError::InvalidBody(format!(
+            "unsafe github ref name: must be at most {MAX_PACKAGE_GIT_REF_BYTES} bytes"
+        )));
+    }
+    if git_ref.split('/').any(|segment| segment == "..") {
+        return Err(ContentsError::InvalidBody(
+            "unsafe github ref name: must not contain a `..` path segment".to_string(),
+        ));
+    }
+    if !git_ref
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'/' | b'-'))
+    {
+        return Err(ContentsError::InvalidBody(
+            "unsafe github ref name: must match ^[A-Za-z0-9_./-]+$".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn repo_url(api_base: &str, r: &PackageRef) -> Result<Url, ContentsError> {
     validate_github_repo_segment(&r.owner).map_err(|reason| {
         ContentsError::InvalidBody(format!("unsafe contents owner segment: {reason}"))
@@ -1205,8 +1491,14 @@ fn repo_url(api_base: &str, r: &PackageRef) -> Result<Url, ContentsError> {
     Ok(url)
 }
 
-fn git_ref_url(api_base: &str, r: &PackageRef, namespace: &str) -> Result<Url, ContentsError> {
+fn git_ref_url(
+    api_base: &str,
+    r: &PackageRef,
+    namespace: &str,
+    git_ref: &str,
+) -> Result<Url, ContentsError> {
     validate_ref_for_contents(r, &r.path)?;
+    validate_git_ref_name(git_ref)?;
     let mut url = Url::parse(&format!("{}/", api_base.trim_end_matches('/')))
         .map_err(|_| ContentsError::Transient("github api base URL is invalid".to_string()))?;
     let base_segments: Vec<String> = url
@@ -1234,9 +1526,89 @@ fn git_ref_url(api_base: &str, r: &PackageRef, namespace: &str) -> Result<Url, C
         segments.push("git");
         segments.push("ref");
         segments.push(namespace);
-        for segment in r.git_ref.split('/') {
+        for segment in git_ref.split('/') {
             segments.push(segment);
         }
+    }
+    Ok(url)
+}
+
+fn git_tag_url(api_base: &str, r: &PackageRef, tag_sha: &str) -> Result<Url, ContentsError> {
+    validate_ref_for_contents(r, &r.path)?;
+    if !is_full_commit_sha(tag_sha) {
+        return Err(ContentsError::InvalidBody(
+            "github git tag object SHA is not a full SHA".to_string(),
+        ));
+    }
+    let mut url = Url::parse(&format!("{}/", api_base.trim_end_matches('/')))
+        .map_err(|_| ContentsError::Transient("github api base URL is invalid".to_string()))?;
+    let base_segments: Vec<String> = url
+        .path_segments()
+        .map(|segments| {
+            segments
+                .filter(|segment| !segment.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    url.set_path("");
+    url.set_query(None);
+    url.set_fragment(None);
+    {
+        let mut segments = url.path_segments_mut().map_err(|_| {
+            ContentsError::Transient("github api base URL cannot be a base".to_string())
+        })?;
+        for segment in base_segments {
+            segments.push(&segment);
+        }
+        segments.push("repos");
+        segments.push(&r.owner);
+        segments.push(&r.repo);
+        segments.push("git");
+        segments.push("tags");
+        segments.push(tag_sha);
+    }
+    Ok(url)
+}
+
+fn commit_url(api_base: &str, r: &PackageRef, commitish: &str) -> Result<Url, ContentsError> {
+    validate_github_repo_segment(&r.owner).map_err(|reason| {
+        ContentsError::InvalidBody(format!("unsafe contents owner segment: {reason}"))
+    })?;
+    validate_github_repo_segment(&r.repo).map_err(|reason| {
+        ContentsError::InvalidBody(format!("unsafe contents repo segment: {reason}"))
+    })?;
+    if !is_hex_commit_prefix(commitish) {
+        return Err(ContentsError::InvalidBody(
+            "github commit ref is not a 7-40 byte hex SHA".to_string(),
+        ));
+    }
+    let mut url = Url::parse(&format!("{}/", api_base.trim_end_matches('/')))
+        .map_err(|_| ContentsError::Transient("github api base URL is invalid".to_string()))?;
+    let base_segments: Vec<String> = url
+        .path_segments()
+        .map(|segments| {
+            segments
+                .filter(|segment| !segment.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    url.set_path("");
+    url.set_query(None);
+    url.set_fragment(None);
+    {
+        let mut segments = url.path_segments_mut().map_err(|_| {
+            ContentsError::Transient("github api base URL cannot be a base".to_string())
+        })?;
+        for segment in base_segments {
+            segments.push(&segment);
+        }
+        segments.push("repos");
+        segments.push(&r.owner);
+        segments.push(&r.repo);
+        segments.push("commits");
+        segments.push(commitish);
     }
     Ok(url)
 }
@@ -1349,6 +1721,10 @@ mod tests {
 
     fn commit_sha() -> &'static str {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+
+    fn tag_sha() -> &'static str {
+        "dddddddddddddddddddddddddddddddddddddddd"
     }
 
     struct SequentialGitRefResponder {
@@ -1921,6 +2297,258 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_read_token_resolves_annotated_tags_to_commits() {
+        let server = MockServer::start().await;
+        let r = pkg("acme", "public-pkgs", "v1.2.3", "packages/a/fkst.toml");
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 4001,
+                "visibility": "public"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs/git/ref/heads/v1.2.3"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs/git/ref/tags/v1.2.3"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": {
+                    "sha": tag_sha(),
+                    "type": "tag"
+                }
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/acme/public-pkgs/git/tags/{}",
+                tag_sha()
+            )))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": {
+                    "sha": commit_sha(),
+                    "type": "commit"
+                }
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", commit_sha()))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("tag-body"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut reader = GitHubContentsReader::new(&client, &server.uri(), None, None, None)
+            .with_public_read_token(Some(&public));
+        assert_eq!(
+            reader
+                .read_raw(&r, &r.path, raw_accept_header())
+                .await
+                .unwrap(),
+            "tag-body"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_read_token_honors_refs_tags_prefix() {
+        let server = MockServer::start().await;
+        let r = pkg(
+            "acme",
+            "public-pkgs",
+            "refs/tags/v1.2.3",
+            "packages/a/fkst.toml",
+        );
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 4003,
+                "visibility": "public"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/git/ref/heads/refs/tags/v1.2.3",
+            ))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("wrong"))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs/git/ref/tags/v1.2.3"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": {
+                    "sha": commit_sha(),
+                    "type": "commit"
+                }
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", commit_sha()))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("prefixed-tag-body"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut reader = GitHubContentsReader::new(&client, &server.uri(), None, None, None)
+            .with_public_read_token(Some(&public));
+        assert_eq!(
+            reader
+                .read_raw(&r, &r.path, raw_accept_header())
+                .await
+                .unwrap(),
+            "prefixed-tag-body"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_read_short_sha_resolves_to_full_public_commit() {
+        let server = MockServer::start().await;
+        let short = &commit_sha()[..12];
+        let r = pkg("acme", "public-pkgs", short, "packages/a/fkst.toml");
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 4004,
+                "visibility": "public"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/acme/public-pkgs/commits/{short}")))
+            .and(|request: &Request| !request.headers.contains_key(AUTHORIZATION.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": commit_sha()
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", commit_sha()))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("short-sha-body"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut reader = GitHubContentsReader::new(&client, &server.uri(), None, None, None)
+            .with_public_read_token(Some(&public));
+        assert_eq!(
+            reader
+                .read_raw(&r, &r.path, raw_accept_header())
+                .await
+                .unwrap(),
+            "short-sha-body"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_read_full_sha_requires_anonymous_commit_proof() {
+        let server = MockServer::start().await;
+        let r = pkg("acme", "public-pkgs", commit_sha(), "packages/a/fkst.toml");
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 4002,
+                "visibility": "public"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/acme/public-pkgs/commits/{}",
+                commit_sha()
+            )))
+            .and(|request: &Request| !request.headers.contains_key(AUTHORIZATION.as_str()))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", commit_sha()))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("token-only-body"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut reader = GitHubContentsReader::new(&client, &server.uri(), None, None, None)
+            .with_public_read_token(Some(&public));
+        let err = reader
+            .read_raw(&r, &r.path, raw_accept_header())
+            .await
+            .expect_err("token-only SHA objects are not public metadata");
+        assert_eq!(err, ContentsError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn public_metadata_request_budget_exhausts_before_http() {
+        let server = MockServer::start().await;
+        let r = pkg("acme", "public-pkgs", "main", "packages/a/fkst.toml");
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("should-not-read"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut reader = GitHubContentsReader::new(&client, &server.uri(), None, None, None)
+            .with_public_read_token(Some(&public))
+            .with_public_metadata_request_budget(0);
+        let err = reader
+            .read_raw(&r, &r.path, raw_accept_header())
+            .await
+            .expect_err("budget is checked before public-token HTTP");
+        assert!(matches!(err, ContentsError::Transient(_)));
+    }
+
+    #[tokio::test]
     async fn anonymous_negative_cache_does_not_mask_authenticated_success() {
         let server = MockServer::start().await;
         let cache = new_github_contents_cache();
@@ -2490,11 +3118,48 @@ mod tests {
 
     #[test]
     fn public_metadata_admission_rejects_over_budget_before_http() {
-        let max_sessions = MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS / MAX_WORK_LABEL_NODES;
-        assert!(validate_public_metadata_repo_pass_budget(max_sessions, true).is_ok());
-        let err = validate_public_metadata_repo_pass_budget(max_sessions + 1, true)
-            .expect_err("over-budget public metadata graph must be rejected up front");
+        assert!(validate_public_metadata_repo_pass_budget(
+            MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS,
+            true
+        )
+        .is_ok());
+        let err = validate_public_metadata_repo_pass_budget(
+            MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS + 1,
+            true,
+        )
+        .expect_err("over-budget public metadata graph must be rejected up front");
         assert!(err.contains(&MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS.to_string()));
-        assert!(validate_public_metadata_repo_pass_budget(max_sessions + 1, false).is_ok());
+        assert!(validate_public_metadata_repo_pass_budget(
+            MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS + 1,
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn target_repo_metadata_refs_do_not_consume_public_admission() {
+        let refs: Vec<_> = (0..4)
+            .map(|i| {
+                pkg(
+                    "Acme",
+                    "Site",
+                    "main",
+                    &format!("packages/workflow-{i}/fkst.toml"),
+                )
+            })
+            .collect();
+        let public_nodes = count_out_of_scope_metadata_refs(refs.iter(), "acme", "site");
+        assert_eq!(public_nodes, 0);
+        assert!(validate_public_metadata_repo_pass_budget(public_nodes, true).is_ok());
+    }
+
+    #[test]
+    fn public_metadata_governor_shares_one_request_budget() {
+        let governor = PublicMetadataGovernor::new(1);
+        assert!(governor.reserve().is_ok());
+        assert!(matches!(
+            governor.reserve(),
+            Err(ContentsError::RateLimited { .. })
+        ));
     }
 }

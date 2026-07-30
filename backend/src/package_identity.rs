@@ -39,6 +39,11 @@ pub const MAX_PACKAGE_PATH_BYTES: usize = 512;
 /// Maximum bytes accepted for one `[event_deps].packages` basename.
 pub const MAX_EVENT_DEP_PACKAGE_NAME_BYTES: usize = 128;
 
+/// True when a package `@ref` is an immutable full Git commit SHA.
+pub fn is_full_commit_sha(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Full package identity for dedupe/cache purposes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackageRefId {

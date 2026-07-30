@@ -105,15 +105,16 @@ pub fn detect_work_label_collisions(
     // 1. Owner of each (creator, label) = the lowest trigger-issue number that holds it.
     //    Both the BTreeMap and the min() reduction are order-independent, so ownership
     //    never depends on the iteration order of `regs` or `work_labels_by_session`.
-    let mut owner_by_label: BTreeMap<(String, &str), i64> = BTreeMap::new();
+    let mut owner_by_label: BTreeMap<(String, String), i64> = BTreeMap::new();
     for reg in regs {
         let Some(labels) = work_labels_by_session.get(&reg.session_id) else {
             continue;
         };
         let creator_key = reg.creator_login.to_ascii_lowercase();
         for label in labels {
+            let label_key = label.to_ascii_lowercase();
             owner_by_label
-                .entry((creator_key.clone(), label.as_str()))
+                .entry((creator_key.clone(), label_key))
                 .and_modify(|owner| *owner = (*owner).min(reg.trigger_issue))
                 .or_insert(reg.trigger_issue);
         }
@@ -129,9 +130,12 @@ pub fn detect_work_label_collisions(
             continue;
         };
         let creator_key = reg.creator_login.to_ascii_lowercase();
-        let sorted: BTreeSet<&str> = labels.iter().map(String::as_str).collect();
-        for label in sorted {
-            match owner_by_label.get(&(creator_key.clone(), label)) {
+        let sorted: BTreeSet<(String, &str)> = labels
+            .iter()
+            .map(|label| (label.to_ascii_lowercase(), label.as_str()))
+            .collect();
+        for (label_key, label) in sorted {
+            match owner_by_label.get(&(creator_key.clone(), label_key)) {
                 Some(&owner) if owner != reg.trigger_issue => {
                     losers.push((
                         reg.trigger_issue,

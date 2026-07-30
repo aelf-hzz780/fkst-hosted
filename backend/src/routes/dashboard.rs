@@ -26,6 +26,9 @@ use crate::github_app::listing::IssueSummary;
 use crate::models::RepoRef;
 
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const MAX_LABEL_ISSUE_PAGES: usize = 10;
+const MAX_LABEL_ISSUES: usize = 1_000;
+const MAX_LABEL_ISSUE_DECODED_BYTES: usize = 4 * 1024 * 1024;
 
 /// The `fkst-*` labels on a trigger issue (control-plane status markers).
 /// `pub(crate)`: the canvas sessions endpoint renders the same projection.
@@ -612,59 +615,6 @@ impl DashboardGithub {
         self.issues_by_label(token, owner, repo, label, "all").await
     }
 
-    /// `GET /repos/{owner}/{repo}/issues?state=<state>` (any bearer token),
-    /// following pagination; PRs are excluded. This repo-level snapshot is used
-    /// by Canvas to avoid one GitHub request per work label.
-    pub(crate) async fn issues_all(
-        &self,
-        token: &SecretString,
-        owner: &str,
-        repo: &str,
-        state: &str,
-    ) -> Result<Vec<IssueWithMeta>, AppError> {
-        let mut url = format!("{}/repos/{owner}/{repo}/issues", self.api_base);
-        let mut query: Option<Vec<(&str, &str)>> =
-            Some(vec![("state", state), ("per_page", "100")]);
-        let mut out = Vec::new();
-        loop {
-            let (page, next): (Vec<RawIssue>, _) = self
-                .get_page(&url, token, query.as_deref(), "issues_all")
-                .await?;
-            out.extend(
-                page.into_iter()
-                    .filter(|r| r.pull_request.is_none())
-                    .map(|r| IssueWithMeta {
-                        summary: IssueSummary {
-                            number: r.number,
-                            title: r.title,
-                            body: r.body,
-                            labels: r.labels.into_iter().map(|l| l.name).collect(),
-                            state: r.state,
-                            assignees: r
-                                .assignees
-                                .into_iter()
-                                .map(|assignee| assignee.login)
-                                .collect(),
-                            user_login: r.user.login,
-                            user_id: r.user.id,
-                        },
-                        html_url: r.html_url,
-                        created_at: r.created_at,
-                        updated_at: r.updated_at,
-                        closed_at: r.closed_at,
-                    }),
-            );
-            match next {
-                Some(n) => {
-                    url = n;
-                    query = None;
-                }
-                None => break,
-            }
-        }
-        Ok(out)
-    }
-
     /// `GET /repos/{owner}/{repo}/issues?labels=<label>&state=<state>` (any
     /// bearer token), following pagination; PRs are excluded. `state` is one of
     /// GitHub's `open`/`closed`/`all` — the canvas overview reads `open` only so
@@ -684,36 +634,75 @@ impl DashboardGithub {
             ("per_page", "100"),
         ]);
         let mut out = Vec::new();
+        let mut pages = 0usize;
+        let mut decoded_bytes = 0usize;
         loop {
+            pages = pages.saturating_add(1);
+            if pages > MAX_LABEL_ISSUE_PAGES {
+                return Err(AppError::Unavailable(format!(
+                    "github issue listing exceeded the maximum of {MAX_LABEL_ISSUE_PAGES} pages for label {label:?}"
+                )));
+            }
             let (page, next): (Vec<RawIssue>, _) = self
                 .get_page(&url, token, query.as_deref(), "issues_by_label")
                 .await?;
-            out.extend(
-                page.into_iter()
-                    .filter(|r| r.pull_request.is_none())
-                    .map(|r| IssueWithMeta {
-                        summary: IssueSummary {
-                            number: r.number,
-                            title: r.title,
-                            body: r.body,
-                            labels: r.labels.into_iter().map(|l| l.name).collect(),
-                            state: r.state,
-                            assignees: r
-                                .assignees
-                                .into_iter()
-                                .map(|assignee| assignee.login)
-                                .collect(),
-                            user_login: r.user.login,
-                            user_id: r.user.id,
-                        },
-                        html_url: r.html_url,
-                        created_at: r.created_at,
-                        updated_at: r.updated_at,
-                        closed_at: r.closed_at,
-                    }),
-            );
+            for raw in page.into_iter().filter(|r| r.pull_request.is_none()) {
+                decoded_bytes = decoded_bytes
+                    .saturating_add(raw.title.len())
+                    .saturating_add(raw.body.len())
+                    .saturating_add(raw.html_url.len())
+                    .saturating_add(raw.state.len())
+                    .saturating_add(
+                        raw.labels
+                            .iter()
+                            .map(|label| label.name.len())
+                            .sum::<usize>(),
+                    )
+                    .saturating_add(
+                        raw.assignees
+                            .iter()
+                            .map(|assignee| assignee.login.len())
+                            .sum::<usize>(),
+                    )
+                    .saturating_add(raw.user.login.len());
+                if decoded_bytes > MAX_LABEL_ISSUE_DECODED_BYTES {
+                    return Err(AppError::Unavailable(format!(
+                        "github issue listing exceeded the decoded byte cap of {MAX_LABEL_ISSUE_DECODED_BYTES} for label {label:?}"
+                    )));
+                }
+                if out.len() >= MAX_LABEL_ISSUES {
+                    return Err(AppError::Unavailable(format!(
+                        "github issue listing exceeded the maximum of {MAX_LABEL_ISSUES} issues for label {label:?}"
+                    )));
+                }
+                out.push(IssueWithMeta {
+                    summary: IssueSummary {
+                        number: raw.number,
+                        title: raw.title,
+                        body: raw.body,
+                        labels: raw.labels.into_iter().map(|l| l.name).collect(),
+                        state: raw.state,
+                        assignees: raw
+                            .assignees
+                            .into_iter()
+                            .map(|assignee| assignee.login)
+                            .collect(),
+                        user_login: raw.user.login,
+                        user_id: raw.user.id,
+                    },
+                    html_url: raw.html_url,
+                    created_at: raw.created_at,
+                    updated_at: raw.updated_at,
+                    closed_at: raw.closed_at,
+                });
+            }
             match next {
                 Some(n) => {
+                    if pages >= MAX_LABEL_ISSUE_PAGES {
+                        return Err(AppError::Unavailable(format!(
+                            "github issue listing exceeded the maximum of {MAX_LABEL_ISSUE_PAGES} pages for label {label:?}"
+                        )));
+                    }
                     url = n;
                     query = None;
                 }
