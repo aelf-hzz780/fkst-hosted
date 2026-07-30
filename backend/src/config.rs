@@ -155,9 +155,11 @@ struct WebhookVars {
     #[serde(default = "defaults::github_api_base_url")]
     github_api_base_url: String,
     /// Optional read-only GitHub credential used only for out-of-scope package
-    /// metadata reads. Env: `FKST_GITHUB_PUBLIC_READ_TOKEN`. Leave unset to use
-    /// bounded anonymous fallback. Must be a public-repo-only credential; never
-    /// use a token with private repository access.
+    /// metadata reads. Env: `FKST_GITHUB_PUBLIC_READ_TOKEN`. Production deployments
+    /// should set it; leaving it unset enables only a single-window best-effort
+    /// anonymous fallback capped at GitHub's unauthenticated public-read budget.
+    /// Must be a public-repo-only credential; never use a token with private
+    /// repository access.
     #[serde(default)]
     github_public_read_token: Option<String>,
 }
@@ -415,7 +417,9 @@ pub struct Config {
     pub github_api_base_url: String,
     /// Optional read-only GitHub credential for public package metadata reads
     /// outside the current GitHub App installation/user-token scope. Env:
-    /// `FKST_GITHUB_PUBLIC_READ_TOKEN`. Held as a secret and never logged.
+    /// `FKST_GITHUB_PUBLIC_READ_TOKEN`. Production should set it; unset anonymous
+    /// fallback is capped to one unauthenticated public-read window. Held as a
+    /// secret and never logged.
     pub github_public_read_token: Option<SecretString>,
     /// Deployment-wide GitHub-identity access policy (`FKST_ACCESS_ALLOWED_USERS`
     /// and `FKST_GLOBAL_ADMINS`, comma-separated logins and/or numeric ids).

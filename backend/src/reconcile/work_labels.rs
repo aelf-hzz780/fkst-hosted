@@ -31,6 +31,12 @@ use crate::reconcile::github_contents::{raw_accept_header, ContentsError, GitHub
 /// GitHub's maximum label-name length, measured in Unicode scalar values.
 pub const GITHUB_LABEL_NAME_MAX_CHARS: usize = 50;
 
+/// Maximum distinct effective work labels one session may poll/retire/ack
+/// against. This bounds downstream GitHub API fan-out: each label can trigger a
+/// count/list query pair in the pending gate and similar per-label calls in
+/// ack/canvas/retire paths.
+pub const MAX_EFFECTIVE_WORK_LABELS_PER_SESSION: usize = 32;
+
 /// The package-side contract carrying the logical-to-effective label mapping.
 pub const SESSION_WORK_LABEL_MAP_JSON_ENV: &str = "FKST_SESSION_WORK_LABEL_MAP_JSON";
 
@@ -233,6 +239,7 @@ pub async fn resolve_work_labels(
             let trimmed = label.trim();
             if !trimmed.is_empty() {
                 labels.insert(trimmed.to_string());
+                validate_work_label_count(labels.len())?;
             }
         }
         // Event-dep siblings live under `packages/<name>` on the SAME repo+ref
@@ -314,6 +321,13 @@ pub async fn resolve_work_label_sets(
         if let Some(work_label) = &reg.def.work_label {
             labels.insert(work_label.clone());
         }
+        if let Err(reason) = validate_work_label_count(labels.len()) {
+            demotions.push((
+                reg.trigger_issue,
+                format!("package work-label discovery failed: {reason}"),
+            ));
+            continue;
+        }
         out.insert(reg.session_id.clone(), labels.into_iter().collect());
     }
     demotions.sort_by_key(|(issue, _)| *issue);
@@ -322,6 +336,15 @@ pub async fn resolve_work_label_sets(
         demotions,
         deferred,
     }
+}
+
+fn validate_work_label_count(count: usize) -> Result<(), WorkLabelDiscoveryError> {
+    if count > MAX_EFFECTIVE_WORK_LABELS_PER_SESSION {
+        return Err(WorkLabelDiscoveryError::Invalid(format!(
+            "effective work-label set has {count} labels, exceeding the maximum of {MAX_EFFECTIVE_WORK_LABELS_PER_SESSION}"
+        )));
+    }
+    Ok(())
 }
 
 /// Fetch + parse one package's `fkst.toml` via the GitHub raw contents API.

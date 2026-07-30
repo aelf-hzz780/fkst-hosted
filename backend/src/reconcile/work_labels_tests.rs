@@ -9,7 +9,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use super::{
     apply_work_label_namespace, provider_session_issue_title, resolve_work_label_sets,
     resolve_work_labels, validate_work_label_namespace, WorkLabelDiscoveryError,
-    GITHUB_LABEL_NAME_MAX_CHARS,
+    GITHUB_LABEL_NAME_MAX_CHARS, MAX_EFFECTIVE_WORK_LABELS_PER_SESSION,
 };
 use crate::goals::trigger_parse::PackageRef;
 use crate::models::RepoRef;
@@ -361,6 +361,107 @@ async fn empty_event_dep_package_name_is_invalid() {
 
     assert!(matches!(err, WorkLabelDiscoveryError::Invalid(_)));
     assert!(err.to_string().contains("must not be empty"));
+}
+
+#[tokio::test]
+async fn discovered_work_labels_allow_exactly_the_session_cap() {
+    let server = MockServer::start().await;
+    let labels: Vec<String> = (0..MAX_EFFECTIVE_WORK_LABELS_PER_SESSION)
+        .map(|i| format!("\"label-{i}\""))
+        .collect();
+    mount_manifest(
+        &server,
+        "o/r/contents/packages/root",
+        "main",
+        &format!("[github]\nwork_labels = [{}]\n", labels.join(",")),
+    )
+    .await;
+
+    let labels = resolve(&server, &[pkg("o", "r", "main", "packages/root")]).await;
+    assert_eq!(labels.len(), MAX_EFFECTIVE_WORK_LABELS_PER_SESSION);
+}
+
+#[tokio::test]
+async fn discovered_work_labels_over_the_session_cap_are_invalid() {
+    let server = MockServer::start().await;
+    let labels: Vec<String> = (0..=MAX_EFFECTIVE_WORK_LABELS_PER_SESSION)
+        .map(|i| format!("\"label-{i}\""))
+        .collect();
+    mount_manifest(
+        &server,
+        "o/r/contents/packages/root",
+        "main",
+        &format!("[github]\nwork_labels = [{}]\n", labels.join(",")),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader =
+        GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
+    let err = resolve_work_labels(&mut reader, &[pkg("o", "r", "main", "packages/root")])
+        .await
+        .expect_err("over-cap work-label fan-out is invalid");
+
+    assert!(matches!(err, WorkLabelDiscoveryError::Invalid(_)));
+    assert!(
+        err.to_string()
+            .contains(&MAX_EFFECTIVE_WORK_LABELS_PER_SESSION.to_string()),
+        "error should name the work-label cap: {err}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_label_plus_discovered_cap_violation_demotes_only_offender() {
+    let server = MockServer::start().await;
+    let labels: Vec<String> = (0..MAX_EFFECTIVE_WORK_LABELS_PER_SESSION)
+        .map(|i| format!("\"label-{i}\""))
+        .collect();
+    mount_manifest(
+        &server,
+        "o/r/contents/packages/bad",
+        "main",
+        &format!("[github]\nwork_labels = [{}]\n", labels.join(",")),
+    )
+    .await;
+    mount_manifest(
+        &server,
+        "o/r/contents/packages/good",
+        "main",
+        "[github]\nwork_labels = [\"fkst-good\"]\n",
+    )
+    .await;
+
+    let regs = vec![
+        reg(
+            "bad",
+            20,
+            "bad-labels",
+            vec![pkg("o", "r", "main", "packages/bad")],
+            Some("explicit-overflow"),
+        ),
+        reg(
+            "good",
+            21,
+            "good-labels",
+            vec![pkg("o", "r", "main", "packages/good")],
+            Some("explicit-good"),
+        ),
+    ];
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader =
+        GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
+    let outcome = resolve_work_label_sets(&mut reader, &regs).await;
+
+    assert!(outcome.deferred.is_none());
+    assert_eq!(outcome.demotions.len(), 1);
+    assert_eq!(outcome.demotions[0].0, 20);
+    assert!(!outcome.by_session.contains_key("bad"));
+    assert_eq!(
+        outcome.by_session.get("good").cloned().unwrap_or_default(),
+        vec!["explicit-good".to_string(), "fkst-good".to_string()]
+    );
 }
 
 #[tokio::test]

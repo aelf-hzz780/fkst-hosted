@@ -64,6 +64,16 @@ fn fourteen_ref_strings() -> Vec<String> {
         .collect()
 }
 
+fn maximum_contract_ref_strings() -> Vec<String> {
+    let owner = "o".repeat(39);
+    let repo = "r".repeat(100);
+    let git_ref = "g".repeat(crate::package_identity::MAX_PACKAGE_GIT_REF_BYTES);
+    let path = "p".repeat(crate::package_identity::MAX_PACKAGE_PATH_BYTES);
+    (0..64)
+        .map(|_| format!("{owner}/{repo}@{git_ref}:{path}"))
+        .collect()
+}
+
 /// The expected parsed [`PackageRef`] for one bundled package name.
 fn expected_ref(name: &str) -> PackageRef {
     pkg(
@@ -357,6 +367,41 @@ async fn unknown_extra_field_still_parses() {
 
     let refs = expand(&server).await.expect("unknown field is ignored");
     assert_eq!(refs, vec![expected_ref("workflow-dev")]);
+}
+
+#[tokio::test]
+async fn maximum_contract_sized_manifest_body_expands() {
+    let server = MockServer::start().await;
+    let mut package_env = serde_json::Map::new();
+    let mut keys = serde_json::Map::new();
+    for i in 0..16 {
+        keys.insert(
+            format!("FKST_KEY{i}"),
+            serde_json::Value::String("x".repeat(900)),
+        );
+    }
+    package_env.insert("pkg".to_string(), serde_json::Value::Object(keys));
+    let body = json!({
+        "schemaVersion": 1,
+        "packages": maximum_contract_ref_strings(),
+        "packageEnv": package_env,
+    })
+    .to_string();
+    assert!(
+        body.len() > 32 * 1024,
+        "fixture must exceed the previous 32 KiB transport cap"
+    );
+    assert!(
+        body.len() < 128 * 1024,
+        "fixture should stay inside the metadata transport cap"
+    );
+    mount_body(&server, body).await;
+
+    let expanded = expand_full(&server)
+        .await
+        .expect("max contract-sized manifest must expand");
+    assert_eq!(expanded.packages.len(), 64);
+    assert_eq!(expanded.package_env["pkg"].len(), 16);
 }
 
 #[tokio::test]

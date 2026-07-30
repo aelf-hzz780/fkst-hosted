@@ -26,10 +26,10 @@ use crate::package_identity::{
 const USER_AGENT_VALUE: &str = "fkst-hosted-api";
 const PUBLIC_SUCCESS_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const AUTHENTICATED_SUCCESS_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
-const PUBLIC_VISIBILITY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const PUBLIC_VISIBILITY_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(65 * 60);
 const RATE_LIMIT_FALLBACK_TTL: Duration = Duration::from_secs(60);
-const MAX_BODY_BYTES: usize = 32 * 1024;
+const MAX_BODY_BYTES: usize = 128 * 1024;
 const MAX_CONTENTS_PATH_BYTES: usize = MAX_PACKAGE_PATH_BYTES + 64;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_CACHE_ENTRIES: usize = 4096;
@@ -135,6 +135,7 @@ struct CacheState {
 struct AnonymousQuota {
     window_start: Instant,
     used: usize,
+    lifetime_used: usize,
     blocked_until: Option<Instant>,
 }
 
@@ -155,6 +156,7 @@ impl CacheState {
             anonymous: AnonymousQuota {
                 window_start: now,
                 used: 0,
+                lifetime_used: 0,
                 blocked_until: None,
             },
         }
@@ -250,6 +252,13 @@ pub enum ContentsError {
     AccessDenied,
     #[error("github contents authorization temporarily unavailable")]
     AuthUnavailable,
+    #[error(
+        "public GitHub package metadata requires FKST_GITHUB_PUBLIC_READ_TOKEN after {attempted_reads} anonymous reads (limit {max_reads})"
+    )]
+    RequiresPublicReadToken {
+        attempted_reads: usize,
+        max_reads: usize,
+    },
     #[error("github contents API rate limited; retry after {retry_after_secs}s")]
     RateLimited { retry_after_secs: u64 },
     #[error("github contents API transient failure: {0}")]
@@ -262,7 +271,10 @@ impl ContentsError {
     pub fn is_deferred(&self) -> bool {
         matches!(
             self,
-            Self::AuthUnavailable | Self::RateLimited { .. } | Self::Transient(_)
+            Self::AuthUnavailable
+                | Self::RequiresPublicReadToken { .. }
+                | Self::RateLimited { .. }
+                | Self::Transient(_)
         )
     }
 
@@ -272,6 +284,7 @@ impl ContentsError {
                 Duration::from_secs((*retry_after_secs).max(1))
             }
             Self::AuthUnavailable | Self::Transient(_) => RATE_LIMIT_FALLBACK_TTL,
+            Self::RequiresPublicReadToken { .. } => RATE_LIMIT_FALLBACK_TTL,
             Self::NotFound | Self::AccessDenied | Self::InvalidBody(_) => NEGATIVE_CACHE_TTL,
         }
     }
@@ -434,7 +447,13 @@ impl<'a> GitHubContentsReader<'a> {
             .await?;
         let status = response.status();
         let result = if status.is_success() {
-            response_body(response).await
+            match response_body(response).await {
+                Ok(body) => match self.ensure_public_repo_visible(r, token).await {
+                    Ok(()) => Ok(body),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            }
         } else {
             Err(classify_non_success_response(response, true).await)
         };
@@ -448,8 +467,8 @@ impl<'a> GitHubContentsReader<'a> {
         token: &SecretString,
     ) -> Result<(), ContentsError> {
         let repo_key = RepoKey::new(&r.owner, &r.repo);
-        if let Some(value) = self.get_public_visibility_cached(&repo_key) {
-            return value;
+        if let Some(Err(error)) = self.get_public_visibility_cached(&repo_key) {
+            return Err(error);
         }
 
         let response = self.send_repo_metadata_request(r, token).await?;
@@ -461,7 +480,9 @@ impl<'a> GitHubContentsReader<'a> {
         } else {
             Err(classify_non_success_response(response, true).await)
         };
-        self.put_public_visibility_cached(repo_key, result.clone());
+        if result.is_err() {
+            self.put_public_visibility_cached(repo_key, result.clone());
+        }
         result
     }
 
@@ -475,9 +496,10 @@ impl<'a> GitHubContentsReader<'a> {
             return value;
         }
         if self.anonymous_fallback_budget == 0 {
-            return Err(ContentsError::Transient(
-                "anonymous contents fallback budget exhausted for this reconcile pass".to_string(),
-            ));
+            return Err(ContentsError::RequiresPublicReadToken {
+                attempted_reads: ANONYMOUS_REQUESTS_PER_WINDOW,
+                max_reads: ANONYMOUS_REQUESTS_PER_WINDOW,
+            });
         }
         let _fetch_guard = self.begin_cached_fetch(CacheBucket::PublicMetadata, r, path, accept)?;
         self.reserve_anonymous_slot()?;
@@ -642,7 +664,7 @@ impl<'a> GitHubContentsReader<'a> {
             .as_ref()
             .err()
             .map(ContentsError::cache_ttl)
-            .unwrap_or(PUBLIC_VISIBILITY_CACHE_TTL);
+            .unwrap_or(PUBLIC_VISIBILITY_NEGATIVE_CACHE_TTL);
         let weight_bytes = visibility_value_weight(&repo_key, &value);
         let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
         let now = Instant::now();
@@ -714,6 +736,12 @@ impl<'a> GitHubContentsReader<'a> {
         };
         let now = Instant::now();
         let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        if guard.anonymous.lifetime_used >= ANONYMOUS_REQUESTS_PER_WINDOW {
+            return Err(ContentsError::RequiresPublicReadToken {
+                attempted_reads: guard.anonymous.lifetime_used,
+                max_reads: ANONYMOUS_REQUESTS_PER_WINDOW,
+            });
+        }
         guard.refresh_anonymous_window(now);
         if let Some(blocked_until) = guard.anonymous.blocked_until {
             if blocked_until > now {
@@ -724,13 +752,13 @@ impl<'a> GitHubContentsReader<'a> {
             guard.anonymous.blocked_until = None;
         }
         if guard.anonymous.used >= ANONYMOUS_REQUESTS_PER_WINDOW {
-            let blocked_until = guard.anonymous.window_start + ANONYMOUS_RATE_LIMIT_WINDOW;
-            guard.anonymous.blocked_until = Some(blocked_until);
-            return Err(ContentsError::RateLimited {
-                retry_after_secs: seconds_until(now, blocked_until),
+            return Err(ContentsError::RequiresPublicReadToken {
+                attempted_reads: guard.anonymous.used,
+                max_reads: ANONYMOUS_REQUESTS_PER_WINDOW,
             });
         }
         guard.anonymous.used += 1;
+        guard.anonymous.lifetime_used += 1;
         Ok(())
     }
 
@@ -1381,7 +1409,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "visibility": "public"
             })))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -1423,6 +1451,75 @@ mod tests {
                 .unwrap(),
             "body"
         );
+    }
+
+    #[tokio::test]
+    async fn public_read_visibility_proof_does_not_authorize_new_paths() {
+        let server = MockServer::start().await;
+        let cache = new_github_contents_cache();
+        let first_ref = pkg("acme", "public-pkgs", "main", "packages/a/fkst.toml");
+        let second_ref = pkg("acme", "public-pkgs", "main", "packages/b/fkst.toml");
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "visibility": "public"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", "main"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("public-body"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut first =
+            GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache.clone()))
+                .with_public_read_token(Some(&public));
+        assert_eq!(
+            first
+                .read_raw(&first_ref, &first_ref.path, raw_accept_header())
+                .await
+                .unwrap(),
+            "public-body"
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs"))
+            .and(header("authorization", "Bearer github_public_read_private"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "visibility": "private"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/b/fkst.toml",
+            ))
+            .and(query_param("ref", "main"))
+            .and(header("authorization", "Bearer github_public_read_private"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("private-body"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let private_public = SecretString::from("github_public_read_private".to_string());
+        let mut second = GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache))
+            .with_public_read_token(Some(&private_public));
+        let err = second
+            .read_raw(&second_ref, &second_ref.path, raw_accept_header())
+            .await
+            .expect_err("path A visibility proof must not authorize path B");
+        assert_eq!(err, ContentsError::AccessDenied);
     }
 
     #[tokio::test]
@@ -1526,13 +1623,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anonymous_gate_preserves_progress_across_rate_windows() {
+    async fn anonymous_gate_requires_public_read_token_after_single_window() {
         let server = MockServer::start().await;
         let cache = new_github_contents_cache();
         Mock::given(method("GET"))
             .and(query_param("ref", "main"))
             .respond_with(ResponseTemplate::new(200).set_body_string("body"))
-            .expect(ANONYMOUS_REQUESTS_PER_WINDOW as u64 + 1)
+            .expect(ANONYMOUS_REQUESTS_PER_WINDOW as u64)
             .mount(&server)
             .await;
 
@@ -1566,8 +1663,14 @@ mod tests {
         let err = reader
             .read_raw(&blocked, &blocked.path, raw_accept_header())
             .await
-            .expect_err("anonymous quota is process-wide");
-        assert!(matches!(err, ContentsError::RateLimited { .. }));
+            .expect_err("anonymous metadata has an explicit single-window support limit");
+        assert!(matches!(
+            err,
+            ContentsError::RequiresPublicReadToken {
+                attempted_reads: ANONYMOUS_REQUESTS_PER_WINDOW,
+                max_reads: ANONYMOUS_REQUESTS_PER_WINDOW,
+            }
+        ));
 
         {
             let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -1575,15 +1678,25 @@ mod tests {
             guard.anonymous.blocked_until = None;
         }
 
+        let rollover = pkg(
+            "acme",
+            "public-pkgs",
+            "main",
+            "packages/rate-window-rollover/fkst.toml",
+        );
         let mut reader =
             GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache.clone()));
-        assert_eq!(
-            reader
-                .read_raw(&blocked, &blocked.path, raw_accept_header())
-                .await
-                .unwrap(),
-            "body"
-        );
+        let err = reader
+            .read_raw(&rollover, &rollover.path, raw_accept_header())
+            .await
+            .expect_err("anonymous metadata must not keep converging across rate windows");
+        assert!(matches!(
+            err,
+            ContentsError::RequiresPublicReadToken {
+                attempted_reads: ANONYMOUS_REQUESTS_PER_WINDOW,
+                max_reads: ANONYMOUS_REQUESTS_PER_WINDOW,
+            }
+        ));
 
         let first = pkg(
             "acme",
