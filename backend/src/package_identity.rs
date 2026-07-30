@@ -24,6 +24,21 @@ pub const MAX_MANIFEST_REFS: usize = 16;
 /// `[event_deps]` work labels for one session.
 pub const MAX_WORK_LABEL_NODES: usize = 256;
 
+/// Maximum bytes accepted for one GitHub owner or repository name segment in a
+/// package ref. GitHub's current repository-name ceiling is lower than this, but
+/// the slightly wider bound keeps this validator provider-agnostic while still
+/// preventing unbounded cache keys.
+pub const MAX_GITHUB_REPO_SEGMENT_BYTES: usize = 100;
+
+/// Maximum bytes accepted for the `@ref` portion of a package ref.
+pub const MAX_PACKAGE_GIT_REF_BYTES: usize = 255;
+
+/// Maximum bytes accepted for the repo-relative `:path` portion of a package ref.
+pub const MAX_PACKAGE_PATH_BYTES: usize = 512;
+
+/// Maximum bytes accepted for one `[event_deps].packages` basename.
+pub const MAX_EVENT_DEP_PACKAGE_NAME_BYTES: usize = 128;
+
 /// Full package identity for dedupe/cache purposes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackageRefId {
@@ -99,6 +114,9 @@ pub fn validate_github_repo_segment(segment: &str) -> Result<(), &'static str> {
     if segment.is_empty() {
         return Err("the segment must not be empty");
     }
+    if segment.len() > MAX_GITHUB_REPO_SEGMENT_BYTES {
+        return Err("the segment is too long");
+    }
     if segment == "." || segment == ".." {
         return Err("the segment must not be `.` or `..`");
     }
@@ -120,6 +138,9 @@ pub fn validate_github_repo_segment(segment: &str) -> Result<(), &'static str> {
 pub fn validate_event_dep_package_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty() {
         return Err("the package name must not be empty");
+    }
+    if name.len() > MAX_EVENT_DEP_PACKAGE_NAME_BYTES {
+        return Err("the package name is too long");
     }
     if name == "." || name == ".." {
         return Err("the package name must not be `.` or `..`");

@@ -6,7 +6,7 @@
 //! path cannot silently turn a GitHub transient/rate-limit into a durable invalid
 //! trigger or an orphaned live session.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,27 +14,34 @@ use futures::StreamExt;
 use reqwest::header::{HeaderMap, ACCEPT, CONTENT_LENGTH, RETRY_AFTER, USER_AGENT};
 use reqwest::{StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
 
 use crate::goals::trigger_parse::PackageRef;
 use crate::package_identity::{
     validate_canonical_path_segments, validate_github_repo_segment, MAX_EFFECTIVE_PACKAGES,
-    MAX_MANIFEST_REFS, MAX_WORK_LABEL_NODES,
+    MAX_MANIFEST_REFS, MAX_PACKAGE_GIT_REF_BYTES, MAX_PACKAGE_PATH_BYTES, MAX_PACKAGE_WORKSPACES,
+    MAX_WORK_LABEL_NODES,
 };
 
 const USER_AGENT_VALUE: &str = "fkst-hosted-api";
-const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+const PUBLIC_SUCCESS_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const AUTHENTICATED_SUCCESS_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const PUBLIC_VISIBILITY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(65 * 60);
 const RATE_LIMIT_FALLBACK_TTL: Duration = Duration::from_secs(60);
-const MAX_BODY_BYTES: u64 = 1024 * 1024;
+const MAX_BODY_BYTES: usize = 32 * 1024;
+const MAX_CONTENTS_PATH_BYTES: usize = MAX_PACKAGE_PATH_BYTES + 64;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_CACHE_ENTRIES: usize = 4096;
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_CACHE_ENTRY_BYTES: usize = 256 * 1024;
+const MAX_CACHE_ENTRY_BYTES: usize = MAX_BODY_BYTES;
+const CACHE_ENTRY_OVERHEAD_BYTES: usize = 512;
 const ERROR_CACHE_ENTRY_BYTES: usize = 256;
+const MAX_IN_FLIGHT_REQUESTS: usize = 128;
 const ANONYMOUS_REQUESTS_PER_WINDOW: usize = 60;
 const ANONYMOUS_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_ANONYMOUS_FALLBACK_BUDGET: usize =
-    MAX_MANIFEST_REFS + MAX_EFFECTIVE_PACKAGES + MAX_WORK_LABEL_NODES;
+    MAX_MANIFEST_REFS + MAX_EFFECTIVE_PACKAGES + MAX_WORK_LABEL_NODES + MAX_PACKAGE_WORKSPACES;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct RepoKey {
@@ -59,6 +66,15 @@ impl RepoKey {
 enum CacheBucket {
     PublicMetadata,
     Authenticated(RepoKey),
+}
+
+impl CacheBucket {
+    fn success_ttl(&self) -> Duration {
+        match self {
+            Self::PublicMetadata => PUBLIC_SUCCESS_CACHE_TTL,
+            Self::Authenticated(_) => AUTHENTICATED_SUCCESS_CACHE_TTL,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -91,6 +107,13 @@ struct CacheEntry {
     weight_bytes: usize,
 }
 
+#[derive(Debug, Clone)]
+struct VisibilityEntry {
+    value: Result<(), ContentsError>,
+    expires_at: Instant,
+    weight_bytes: usize,
+}
+
 /// Shared TTL cache for GitHub contents reads. It is process-local and bounded by
 /// TTL + resident bytes rather than durability: stale public package metadata is
 /// much safer than repeatedly consuming anonymous quota every reconcile sweep,
@@ -101,8 +124,10 @@ pub struct GitHubContentsCache(Arc<Mutex<CacheState>>);
 #[derive(Debug)]
 struct CacheState {
     entries: HashMap<CacheKey, CacheEntry>,
+    public_visibility: HashMap<RepoKey, VisibilityEntry>,
     total_weight_bytes: usize,
-    in_flight: HashSet<CacheKey>,
+    in_flight: HashMap<CacheKey, usize>,
+    in_flight_weight_bytes: usize,
     anonymous: AnonymousQuota,
 }
 
@@ -123,8 +148,10 @@ impl CacheState {
     fn new(now: Instant) -> Self {
         Self {
             entries: HashMap::new(),
+            public_visibility: HashMap::new(),
             total_weight_bytes: 0,
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
+            in_flight_weight_bytes: 0,
             anonymous: AnonymousQuota {
                 window_start: now,
                 used: 0,
@@ -143,6 +170,15 @@ impl CacheState {
         for key in expired {
             self.remove_entry(&key);
         }
+        let expired_visibility: Vec<RepoKey> = self
+            .public_visibility
+            .iter()
+            .filter(|(_, entry)| entry.expires_at <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired_visibility {
+            self.remove_visibility(&key);
+        }
     }
 
     fn remove_entry(&mut self, key: &CacheKey) {
@@ -151,24 +187,52 @@ impl CacheState {
         }
     }
 
-    fn evict_oldest(&mut self) -> bool {
-        let Some(key) = self
-            .entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.expires_at)
-            .map(|(key, _)| key.clone())
-        else {
-            return false;
-        };
-        self.remove_entry(&key);
-        true
+    fn remove_visibility(&mut self, key: &RepoKey) {
+        if let Some(entry) = self.public_visibility.remove(key) {
+            self.total_weight_bytes = self.total_weight_bytes.saturating_sub(entry.weight_bytes);
+        }
+    }
+
+    fn evict_oldest_cache_item(&mut self) -> bool {
+        match (
+            self.entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(key, entry)| (key.clone(), entry.expires_at)),
+            self.public_visibility
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(key, entry)| (key.clone(), entry.expires_at)),
+        ) {
+            (Some((entry_key, entry_expires)), Some((visibility_key, visibility_expires))) => {
+                if entry_expires <= visibility_expires {
+                    self.remove_entry(&entry_key);
+                } else {
+                    self.remove_visibility(&visibility_key);
+                }
+                true
+            }
+            (Some((entry_key, _)), None) => {
+                self.remove_entry(&entry_key);
+                true
+            }
+            (None, Some((visibility_key, _))) => {
+                self.remove_visibility(&visibility_key);
+                true
+            }
+            (None, None) => false,
+        }
+    }
+
+    fn reserved_weight_bytes(&self) -> usize {
+        self.total_weight_bytes
+            .saturating_add(self.in_flight_weight_bytes)
     }
 
     fn refresh_anonymous_window(&mut self, now: Instant) {
         if now.duration_since(self.anonymous.window_start) >= ANONYMOUS_RATE_LIMIT_WINDOW {
             self.anonymous.window_start = now;
             self.anonymous.used = 0;
-            self.anonymous.blocked_until = None;
         }
     }
 }
@@ -211,6 +275,11 @@ impl ContentsError {
             Self::NotFound | Self::AccessDenied | Self::InvalidBody(_) => NEGATIVE_CACHE_TTL,
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct RepoMetadataResponse {
+    visibility: Option<String>,
 }
 
 /// Scope-aware GitHub contents reader. `credential_scope` names the repo covered
@@ -274,7 +343,7 @@ impl<'a> GitHubContentsReader<'a> {
         path: &str,
         accept: &'static str,
     ) -> Result<String, ContentsError> {
-        validate_contents_path(path)?;
+        validate_ref_for_contents(r, path)?;
 
         let scoped = self
             .credential_scope
@@ -357,6 +426,7 @@ impl<'a> GitHubContentsReader<'a> {
         if let Some(value) = self.get_cached(CacheBucket::PublicMetadata, r, path, accept) {
             return value;
         }
+        self.ensure_public_repo_visible(r, token).await?;
         let _fetch_guard = self.begin_cached_fetch(CacheBucket::PublicMetadata, r, path, accept)?;
 
         let response = self
@@ -369,6 +439,29 @@ impl<'a> GitHubContentsReader<'a> {
             Err(classify_non_success_response(response, true).await)
         };
         self.put_cached(CacheBucket::PublicMetadata, r, path, accept, result.clone());
+        result
+    }
+
+    async fn ensure_public_repo_visible(
+        &self,
+        r: &PackageRef,
+        token: &SecretString,
+    ) -> Result<(), ContentsError> {
+        let repo_key = RepoKey::new(&r.owner, &r.repo);
+        if let Some(value) = self.get_public_visibility_cached(&repo_key) {
+            return value;
+        }
+
+        let response = self.send_repo_metadata_request(r, token).await?;
+        let status = response.status();
+        let result = if status.is_success() {
+            response_body(response)
+                .await
+                .and_then(parse_public_visibility_proof)
+        } else {
+            Err(classify_non_success_response(response, true).await)
+        };
+        self.put_public_visibility_cached(repo_key, result.clone());
         result
     }
 
@@ -426,6 +519,25 @@ impl<'a> GitHubContentsReader<'a> {
         })
     }
 
+    async fn send_repo_metadata_request(
+        &self,
+        r: &PackageRef,
+        token: &SecretString,
+    ) -> Result<reqwest::Response, ContentsError> {
+        let url = repo_url(&self.api_base, r)?;
+        self.http
+            .get(url)
+            .header(ACCEPT, json_accept_header())
+            .header(USER_AGENT, USER_AGENT_VALUE)
+            .bearer_auth(token.expose_secret())
+            .send()
+            .await
+            .map_err(|err| {
+                tracing::warn!(error = %err, "github repo metadata request transport error");
+                ContentsError::Transient("transport error".to_string())
+            })
+    }
+
     fn get_cached_success(
         &self,
         bucket: CacheBucket,
@@ -473,28 +585,80 @@ impl<'a> GitHubContentsReader<'a> {
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
-        let Some(weight_bytes) = cached_value_weight(&value) else {
+        let ttl = value
+            .as_ref()
+            .err()
+            .map(ContentsError::cache_ttl)
+            .unwrap_or_else(|| bucket.success_ttl());
+        let key = CacheKey::new(bucket, r, path, accept);
+        let Some(weight_bytes) = cached_value_weight(&key, &value) else {
+            return;
+        };
+        let value = value.map(Arc::<str>::from);
+        let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let now = Instant::now();
+        guard.prune_expired(now);
+        guard.remove_entry(&key);
+        while (guard.entries.len() + guard.public_visibility.len() >= MAX_CACHE_ENTRIES
+            || guard.reserved_weight_bytes().saturating_add(weight_bytes) > MAX_CACHE_BYTES)
+            && guard.evict_oldest_cache_item()
+        {}
+        if guard.reserved_weight_bytes().saturating_add(weight_bytes) > MAX_CACHE_BYTES {
+            return;
+        }
+        guard.total_weight_bytes = guard.total_weight_bytes.saturating_add(weight_bytes);
+        guard.entries.insert(
+            key,
+            CacheEntry {
+                value,
+                expires_at: now + ttl,
+                weight_bytes,
+            },
+        );
+    }
+
+    fn get_public_visibility_cached(
+        &self,
+        repo_key: &RepoKey,
+    ) -> Option<Result<(), ContentsError>> {
+        let cache = self.cache.as_ref()?;
+        let now = Instant::now();
+        let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        match guard.public_visibility.get(repo_key) {
+            Some(entry) if entry.expires_at > now => Some(entry.value.clone()),
+            Some(_) => {
+                guard.remove_visibility(repo_key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn put_public_visibility_cached(&self, repo_key: RepoKey, value: Result<(), ContentsError>) {
+        let Some(cache) = self.cache.as_ref() else {
             return;
         };
         let ttl = value
             .as_ref()
             .err()
             .map(ContentsError::cache_ttl)
-            .unwrap_or(SUCCESS_CACHE_TTL);
-        let key = CacheKey::new(bucket, r, path, accept);
-        let value = value.map(Arc::<str>::from);
+            .unwrap_or(PUBLIC_VISIBILITY_CACHE_TTL);
+        let weight_bytes = visibility_value_weight(&repo_key, &value);
         let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
         let now = Instant::now();
         guard.prune_expired(now);
-        guard.remove_entry(&key);
-        while (guard.entries.len() >= MAX_CACHE_ENTRIES
-            || guard.total_weight_bytes.saturating_add(weight_bytes) > MAX_CACHE_BYTES)
-            && guard.evict_oldest()
+        guard.remove_visibility(&repo_key);
+        while (guard.entries.len() + guard.public_visibility.len() >= MAX_CACHE_ENTRIES
+            || guard.reserved_weight_bytes().saturating_add(weight_bytes) > MAX_CACHE_BYTES)
+            && guard.evict_oldest_cache_item()
         {}
+        if guard.reserved_weight_bytes().saturating_add(weight_bytes) > MAX_CACHE_BYTES {
+            return;
+        }
         guard.total_weight_bytes = guard.total_weight_bytes.saturating_add(weight_bytes);
-        guard.entries.insert(
-            key,
-            CacheEntry {
+        guard.public_visibility.insert(
+            repo_key,
+            VisibilityEntry {
                 value,
                 expires_at: now + ttl,
                 weight_bytes,
@@ -514,11 +678,29 @@ impl<'a> GitHubContentsReader<'a> {
         };
         let key = CacheKey::new(bucket, r, path, accept);
         let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        if !guard.in_flight.insert(key.clone()) {
+        if guard.in_flight.contains_key(&key) {
             return Err(ContentsError::Transient(
                 "github contents request already in flight".to_string(),
             ));
         }
+        if guard.in_flight.len() >= MAX_IN_FLIGHT_REQUESTS {
+            return Err(ContentsError::Transient(
+                "too many github contents requests already in flight".to_string(),
+            ));
+        }
+        let weight_bytes = cache_key_weight(&key);
+        let now = Instant::now();
+        guard.prune_expired(now);
+        while guard.reserved_weight_bytes().saturating_add(weight_bytes) > MAX_CACHE_BYTES
+            && guard.evict_oldest_cache_item()
+        {}
+        if guard.reserved_weight_bytes().saturating_add(weight_bytes) > MAX_CACHE_BYTES {
+            return Err(ContentsError::Transient(
+                "github contents cache budget is temporarily exhausted".to_string(),
+            ));
+        }
+        guard.in_flight.insert(key.clone(), weight_bytes);
+        guard.in_flight_weight_bytes = guard.in_flight_weight_bytes.saturating_add(weight_bytes);
         drop(guard);
         Ok(CacheFetchGuard {
             cache: Some(cache),
@@ -561,7 +743,11 @@ impl<'a> GitHubContentsReader<'a> {
         };
         let now = Instant::now();
         let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        guard.anonymous.blocked_until = Some(now + Duration::from_secs((*retry_after_secs).max(1)));
+        let candidate = now + Duration::from_secs((*retry_after_secs).max(1));
+        guard.anonymous.blocked_until = Some(match guard.anonymous.blocked_until {
+            Some(existing) if existing > candidate => existing,
+            _ => candidate,
+        });
     }
 }
 
@@ -577,15 +763,67 @@ impl Drop for CacheFetchGuard {
             return;
         };
         let mut guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        guard.in_flight.remove(key);
+        if let Some(weight_bytes) = guard.in_flight.remove(key) {
+            guard.in_flight_weight_bytes =
+                guard.in_flight_weight_bytes.saturating_sub(weight_bytes);
+        }
     }
 }
 
-fn cached_value_weight(value: &Result<String, ContentsError>) -> Option<usize> {
+fn cached_value_weight(key: &CacheKey, value: &Result<String, ContentsError>) -> Option<usize> {
+    let key_weight = cache_key_weight(key);
     match value {
-        Ok(body) if body.len() <= MAX_CACHE_ENTRY_BYTES => Some(body.len()),
+        Ok(body) if body.len() <= MAX_CACHE_ENTRY_BYTES => {
+            Some(key_weight.saturating_add(body.len()))
+        }
         Ok(_) => None,
-        Err(error) => Some(ERROR_CACHE_ENTRY_BYTES.saturating_add(error.to_string().len())),
+        Err(error) => Some(
+            key_weight
+                .saturating_add(ERROR_CACHE_ENTRY_BYTES)
+                .saturating_add(error.to_string().len()),
+        ),
+    }
+}
+
+fn visibility_value_weight(key: &RepoKey, value: &Result<(), ContentsError>) -> usize {
+    let base = CACHE_ENTRY_OVERHEAD_BYTES
+        .saturating_add(key.owner.len())
+        .saturating_add(key.repo.len());
+    match value {
+        Ok(()) => base,
+        Err(error) => base
+            .saturating_add(ERROR_CACHE_ENTRY_BYTES)
+            .saturating_add(error.to_string().len()),
+    }
+}
+
+fn cache_key_weight(key: &CacheKey) -> usize {
+    let bucket_weight = match &key.bucket {
+        CacheBucket::PublicMetadata => 0,
+        CacheBucket::Authenticated(scope) => scope.owner.len().saturating_add(scope.repo.len()),
+    };
+    CACHE_ENTRY_OVERHEAD_BYTES
+        .saturating_add(bucket_weight)
+        .saturating_add(key.owner.len())
+        .saturating_add(key.repo.len())
+        .saturating_add(key.git_ref.len())
+        .saturating_add(key.path.len())
+        .saturating_add(key.accept.len())
+}
+
+fn parse_public_visibility_proof(body: String) -> Result<(), ContentsError> {
+    let metadata: RepoMetadataResponse = serde_json::from_str(&body).map_err(|_| {
+        ContentsError::InvalidBody("github repo metadata is not valid JSON".to_string())
+    })?;
+    match metadata.visibility.as_deref() {
+        Some("public") => Ok(()),
+        Some("private" | "internal") => Err(ContentsError::AccessDenied),
+        Some(other) => Err(ContentsError::InvalidBody(format!(
+            "github repo visibility {other:?} is not accepted for public metadata"
+        ))),
+        None => Err(ContentsError::InvalidBody(
+            "github repo metadata is missing the visibility field".to_string(),
+        )),
     }
 }
 
@@ -695,6 +933,11 @@ fn mentions_rate_limit(body: &str) -> bool {
 }
 
 fn validate_contents_path(path: &str) -> Result<(), ContentsError> {
+    if path.len() > MAX_CONTENTS_PATH_BYTES {
+        return Err(ContentsError::InvalidBody(format!(
+            "unsafe contents path: must be at most {MAX_CONTENTS_PATH_BYTES} bytes"
+        )));
+    }
     validate_canonical_path_segments(path)
         .map_err(|reason| ContentsError::InvalidBody(format!("unsafe contents path: {reason}")))?;
     if !path
@@ -706,6 +949,77 @@ fn validate_contents_path(path: &str) -> Result<(), ContentsError> {
         ));
     }
     Ok(())
+}
+
+fn validate_ref_for_contents(r: &PackageRef, path: &str) -> Result<(), ContentsError> {
+    validate_github_repo_segment(&r.owner).map_err(|reason| {
+        ContentsError::InvalidBody(format!("unsafe contents owner segment: {reason}"))
+    })?;
+    validate_github_repo_segment(&r.repo).map_err(|reason| {
+        ContentsError::InvalidBody(format!("unsafe contents repo segment: {reason}"))
+    })?;
+    if r.git_ref.is_empty() {
+        return Err(ContentsError::InvalidBody(
+            "unsafe contents git ref: must not be empty".to_string(),
+        ));
+    }
+    if r.git_ref.len() > MAX_PACKAGE_GIT_REF_BYTES {
+        return Err(ContentsError::InvalidBody(format!(
+            "unsafe contents git ref: must be at most {MAX_PACKAGE_GIT_REF_BYTES} bytes"
+        )));
+    }
+    if r.git_ref.split('/').any(|segment| segment == "..") {
+        return Err(ContentsError::InvalidBody(
+            "unsafe contents git ref: must not contain a `..` path segment".to_string(),
+        ));
+    }
+    if !r
+        .git_ref
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b'/'))
+    {
+        return Err(ContentsError::InvalidBody(
+            "unsafe contents git ref: must match ^[A-Za-z0-9_./-]+$".to_string(),
+        ));
+    }
+    validate_contents_path(path)?;
+    Ok(())
+}
+
+fn repo_url(api_base: &str, r: &PackageRef) -> Result<Url, ContentsError> {
+    validate_github_repo_segment(&r.owner).map_err(|reason| {
+        ContentsError::InvalidBody(format!("unsafe contents owner segment: {reason}"))
+    })?;
+    validate_github_repo_segment(&r.repo).map_err(|reason| {
+        ContentsError::InvalidBody(format!("unsafe contents repo segment: {reason}"))
+    })?;
+
+    let mut url = Url::parse(&format!("{}/", api_base.trim_end_matches('/')))
+        .map_err(|_| ContentsError::Transient("github api base URL is invalid".to_string()))?;
+    let base_segments: Vec<String> = url
+        .path_segments()
+        .map(|segments| {
+            segments
+                .filter(|segment| !segment.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    url.set_path("");
+    url.set_query(None);
+    url.set_fragment(None);
+    {
+        let mut segments = url.path_segments_mut().map_err(|_| {
+            ContentsError::Transient("github api base URL cannot be a base".to_string())
+        })?;
+        for segment in base_segments {
+            segments.push(&segment);
+        }
+        segments.push("repos");
+        segments.push(&r.owner);
+        segments.push(&r.repo);
+    }
+    Ok(url)
 }
 
 fn contents_url(api_base: &str, r: &PackageRef, path: &str) -> Result<Url, ContentsError> {
@@ -756,13 +1070,13 @@ async fn response_body(response: reqwest::Response) -> Result<String, ContentsEr
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
     {
-        if length > MAX_BODY_BYTES {
+        if length > MAX_BODY_BYTES as u64 {
             return Err(ContentsError::InvalidBody(format!(
                 "body exceeds {MAX_BODY_BYTES} bytes"
             )));
         }
     }
-    let bytes = response_bytes_limited(response, MAX_BODY_BYTES as usize).await?;
+    let bytes = response_bytes_limited(response, MAX_BODY_BYTES).await?;
     String::from_utf8(bytes)
         .map_err(|_| ContentsError::InvalidBody("body is not valid UTF-8".to_string()))
 }
@@ -944,6 +1258,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_read_token_requires_public_visibility_before_contents() {
+        let server = MockServer::start().await;
+        let cache = new_github_contents_cache();
+        let r = pkg("acme", "private-pkgs", "main", "packages/a/fkst.toml");
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/private-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", "main"))
+            .and(header("authorization", "Bearer ghs_contents_secret"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/private-pkgs"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "visibility": "private",
+                "private": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/private-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", "main"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("private-body"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let token = tok();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut first = GitHubContentsReader::new(
+            &client,
+            &server.uri(),
+            Some(&token),
+            Some(("acme", "site")),
+            Some(cache.clone()),
+        )
+        .with_public_read_token(Some(&public));
+        let err = first
+            .read_raw(&r, &r.path, raw_accept_header())
+            .await
+            .expect_err("private repo visibility fails closed");
+        assert_eq!(err, ContentsError::AccessDenied);
+
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/private-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", "main"))
+            .and(|request: &Request| !request.headers.contains_key(AUTHORIZATION.as_str()))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut second = GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache));
+        let err = second
+            .read_raw(&r, &r.path, raw_accept_header())
+            .await
+            .expect_err("private body was not seeded into the public metadata cache");
+        assert_eq!(err, ContentsError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn public_read_token_missing_visibility_fails_closed() {
+        let server = MockServer::start().await;
+        let r = pkg("acme", "public-pkgs", "main", "packages/a/fkst.toml");
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("body"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut reader = GitHubContentsReader::new(&client, &server.uri(), None, None, None)
+            .with_public_read_token(Some(&public));
+        let err = reader
+            .read_raw(&r, &r.path, raw_accept_header())
+            .await
+            .expect_err("missing visibility field fails closed");
+        assert!(matches!(err, ContentsError::InvalidBody(_)));
+    }
+
+    #[tokio::test]
     async fn public_read_token_preempts_anonymous_fallback() {
         let server = MockServer::start().await;
         let cache = new_github_contents_cache();
@@ -955,6 +1372,15 @@ mod tests {
             .and(query_param("ref", "main"))
             .and(header("authorization", "Bearer ghs_contents_secret"))
             .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "visibility": "public"
+            })))
             .expect(1)
             .mount(&server)
             .await;
@@ -1280,11 +1706,7 @@ mod tests {
             .and(path("/repos/acme/site/contents/packages/huge/fkst.toml"))
             .and(query_param("ref", "main"))
             .and(header("authorization", "Bearer ghs_contents_secret"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![
-                b'x';
-                MAX_BODY_BYTES as usize
-                    + 1
-            ]))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; MAX_BODY_BYTES + 1]))
             .expect(1)
             .mount(&server)
             .await;
@@ -1303,6 +1725,44 @@ mod tests {
             .await
             .expect_err("oversized body is invalid");
         assert!(matches!(err, ContentsError::InvalidBody(_)));
+    }
+
+    #[tokio::test]
+    async fn max_size_success_body_is_admitted_to_public_cache() {
+        let server = MockServer::start().await;
+        let cache = new_github_contents_cache();
+        let r = pkg("acme", "public-pkgs", "main", "packages/max/fkst.toml");
+        let body = "x".repeat(MAX_BODY_BYTES);
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/max/fkst.toml",
+            ))
+            .and(query_param("ref", "main"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let mut first =
+            GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache.clone()));
+        assert_eq!(
+            first
+                .read_raw(&r, &r.path, raw_accept_header())
+                .await
+                .unwrap(),
+            body
+        );
+
+        let mut second = GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache));
+        assert_eq!(
+            second
+                .read_raw(&r, &r.path, raw_accept_header())
+                .await
+                .unwrap(),
+            body,
+            "every body accepted by the reader must be admitted to cache"
+        );
     }
 
     #[tokio::test]
@@ -1444,6 +1904,41 @@ mod tests {
             .read_raw(&r, &r.path, raw_accept_header())
             .await
             .expect_err("dot-only owner fails closed");
+        assert!(matches!(err, ContentsError::InvalidBody(_)));
+    }
+
+    #[tokio::test]
+    async fn long_ref_or_contents_path_is_rejected_before_http() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("should-not-read"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let token = tok();
+        let long_ref = "r".repeat(MAX_PACKAGE_GIT_REF_BYTES + 1);
+        let r = pkg("acme", "site", &long_ref, "packages/a/fkst.toml");
+        let mut reader = GitHubContentsReader::new(
+            &client,
+            &server.uri(),
+            Some(&token),
+            Some(("acme", "site")),
+            None,
+        );
+        let err = reader
+            .read_raw(&r, &r.path, raw_accept_header())
+            .await
+            .expect_err("long git ref fails closed");
+        assert!(matches!(err, ContentsError::InvalidBody(_)));
+
+        let long_path = "p".repeat(MAX_CONTENTS_PATH_BYTES + 1);
+        let r = pkg("acme", "site", "main", &long_path);
+        let err = reader
+            .read_raw(&r, &r.path, raw_accept_header())
+            .await
+            .expect_err("long contents path fails closed");
         assert!(matches!(err, ContentsError::InvalidBody(_)));
     }
 

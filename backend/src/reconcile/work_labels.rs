@@ -239,9 +239,6 @@ pub async fn resolve_work_labels(
         // (workspace convention: package name == directory basename).
         for name in manifest.event_deps.packages {
             let name = name.trim();
-            if name.is_empty() {
-                continue;
-            }
             validate_event_dep_package_name(name).map_err(|reason| {
                 WorkLabelDiscoveryError::Invalid(format!(
                     "event dependency package name {name:?} is invalid: {reason}"

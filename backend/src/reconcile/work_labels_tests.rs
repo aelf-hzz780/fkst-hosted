@@ -341,6 +341,29 @@ async fn malicious_event_dep_package_name_is_rejected_before_followup_http() {
 }
 
 #[tokio::test]
+async fn empty_event_dep_package_name_is_invalid() {
+    let server = MockServer::start().await;
+    mount_manifest(
+        &server,
+        "o/r/contents/packages/root",
+        "main",
+        "[event_deps]\npackages = [\"\"]\n",
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader =
+        GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
+    let err = resolve_work_labels(&mut reader, &[pkg("o", "r", "main", "packages/root")])
+        .await
+        .expect_err("empty event dependency is invalid");
+
+    assert!(matches!(err, WorkLabelDiscoveryError::Invalid(_)));
+    assert!(err.to_string().contains("must not be empty"));
+}
+
+#[tokio::test]
 async fn work_label_set_demotion_does_not_block_healthy_sibling() {
     let server = MockServer::start().await;
     mount_manifest(

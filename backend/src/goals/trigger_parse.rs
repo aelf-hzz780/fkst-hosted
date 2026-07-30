@@ -515,6 +515,9 @@ pub(crate) fn parse_package_ref(value: &str) -> Result<PackageRef, AppError> {
     if git_ref.is_empty() {
         return Err(reject("the ref must not be empty"));
     }
+    if git_ref.len() > crate::package_identity::MAX_PACKAGE_GIT_REF_BYTES {
+        return Err(reject("the ref is too long"));
+    }
     if git_ref.split('/').any(|segment| segment == "..") {
         return Err(reject("the ref must not contain a `..` path segment"));
     }
@@ -524,6 +527,9 @@ pub(crate) fn parse_package_ref(value: &str) -> Result<PackageRef, AppError> {
 
     // `path`: repo-relative, canonical, no traversal/aliasing segments, only the
     // safe token set. Mirrors the pod planner's checkout-root join semantics.
+    if path.len() > crate::package_identity::MAX_PACKAGE_PATH_BYTES {
+        return Err(reject("the path is too long"));
+    }
     crate::package_identity::validate_canonical_path_segments(path).map_err(reject)?;
     if !ref_path_regex().is_match(path) {
         return Err(reject("the path must match ^[A-Za-z0-9_./-]+$"));

@@ -497,6 +497,36 @@ fn package_ref_illegal_space_char_is_422_naming_the_value() {
     assert!(msg.contains("path"), "must flag the path part: {msg}");
 }
 
+#[test]
+fn package_ref_overlong_ref_and_path_are_422() {
+    let long_ref = "r".repeat(crate::package_identity::MAX_PACKAGE_GIT_REF_BYTES + 1);
+    let ref_msg = err_message(&body_with_package(&format!("o/r@{long_ref}:pkg")));
+    assert!(
+        ref_msg.contains("Packages"),
+        "must name the section: {ref_msg}"
+    );
+    assert!(ref_msg.contains("ref"), "must flag the ref part: {ref_msg}");
+    assert!(
+        ref_msg.contains("too long"),
+        "must flag the length limit: {ref_msg}"
+    );
+
+    let long_path = "p".repeat(crate::package_identity::MAX_PACKAGE_PATH_BYTES + 1);
+    let path_msg = err_message(&body_with_package(&format!("o/r@dev:{long_path}")));
+    assert!(
+        path_msg.contains("Packages"),
+        "must name the section: {path_msg}"
+    );
+    assert!(
+        path_msg.contains("path"),
+        "must flag the path part: {path_msg}"
+    );
+    assert!(
+        path_msg.contains("too long"),
+        "must flag the length limit: {path_msg}"
+    );
+}
+
 // ---- Manifest (optional; reuses the `### Packages` grammar verbatim) ----
 
 /// Build a body with the required sections held valid plus a `### Manifest`

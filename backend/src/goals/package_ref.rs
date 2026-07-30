@@ -87,6 +87,11 @@ fn validate_owner_repo_segment(segment: &str, which: &str, raw: &str) -> Result<
 /// Enforce the `@ref` charset + the `..`-segment ban (a `..` could escape the
 /// intended ref namespace).
 fn validate_git_ref(git_ref: &str, raw: &str) -> Result<(), String> {
+    if git_ref.len() > crate::package_identity::MAX_PACKAGE_GIT_REF_BYTES {
+        return Err(format!(
+            "package ref {raw:?} has an invalid @ref {git_ref:?}: the ref is too long"
+        ));
+    }
     if !ref_or_path_regex().is_match(git_ref) {
         return Err(format!(
             "package ref {raw:?} has an invalid @ref {git_ref:?}: must match ^[A-Za-z0-9_./-]+$"
@@ -103,6 +108,11 @@ fn validate_git_ref(git_ref: &str, raw: &str) -> Result<(), String> {
 /// Enforce the `:path` charset, the no-leading-`/` rule, and the `..`-segment ban
 /// (traversal guard — the entrypoint joins `path` onto the clone root).
 fn validate_package_path(path: &str, raw: &str) -> Result<(), String> {
+    if path.len() > crate::package_identity::MAX_PACKAGE_PATH_BYTES {
+        return Err(format!(
+            "package ref {raw:?} has an invalid :path {path:?}: the path is too long"
+        ));
+    }
     crate::package_identity::validate_canonical_path_segments(path)
         .map_err(|reason| format!("package ref {raw:?} has a :path {path:?}: {reason}"))?;
     if !ref_or_path_regex().is_match(path) {
@@ -191,6 +201,19 @@ mod tests {
                 "must name the dot-segment rule: {err}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_overlong_ref_and_path() {
+        let long_ref = "r".repeat(crate::package_identity::MAX_PACKAGE_GIT_REF_BYTES + 1);
+        let ref_err =
+            parse_package_ref(&format!("o/r@{long_ref}:pkg")).expect_err("overlong ref must fail");
+        assert!(ref_err.contains("too long"), "{ref_err}");
+
+        let long_path = "p".repeat(crate::package_identity::MAX_PACKAGE_PATH_BYTES + 1);
+        let path_err = parse_package_ref(&format!("o/r@dev:{long_path}"))
+            .expect_err("overlong path must fail");
+        assert!(path_err.contains("too long"), "{path_err}");
     }
 
     #[test]
