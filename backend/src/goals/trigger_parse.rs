@@ -535,17 +535,9 @@ pub(crate) fn parse_package_ref(value: &str) -> Result<PackageRef, AppError> {
         return Err(reject("the ref must match ^[A-Za-z0-9_./-]+$"));
     }
 
-    // `path`: non-empty, not absolute, no `..` traversal segment, only the safe
-    // token set. Mirrors the path-safety checks the old Package Roots applied.
-    if path.is_empty() {
-        return Err(reject("the path must not be empty"));
-    }
-    if path.starts_with('/') {
-        return Err(reject("the path must not start with `/`"));
-    }
-    if path.split('/').any(|segment| segment == "..") {
-        return Err(reject("the path must not contain a `..` path segment"));
-    }
+    // `path`: repo-relative, canonical, no traversal/aliasing segments, only the
+    // safe token set. Mirrors the pod planner's checkout-root join semantics.
+    crate::package_identity::validate_canonical_path_segments(path).map_err(reject)?;
     if !ref_path_regex().is_match(path) {
         return Err(reject("the path must match ^[A-Za-z0-9_./-]+$"));
     }

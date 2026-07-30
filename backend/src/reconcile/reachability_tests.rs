@@ -6,6 +6,7 @@ use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
+use crate::reconcile::github_contents::GitHubContentsReader;
 
 fn pkg(owner: &str, repo: &str, git_ref: &str, path_: &str) -> PackageRef {
     PackageRef {
@@ -18,6 +19,30 @@ fn pkg(owner: &str, repo: &str, git_ref: &str, path_: &str) -> PackageRef {
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder().build().expect("client")
+}
+
+fn tok() -> secrecy::SecretString {
+    secrecy::SecretString::from("reach-token".to_string())
+}
+
+async fn reachable(
+    server: &MockServer,
+    refs: &[PackageRef],
+    token: Option<&secrecy::SecretString>,
+) -> Result<(), ReachabilityError> {
+    let http = client();
+    let mut reader =
+        GitHubContentsReader::new(&http, &server.uri(), token, Some(("acme", "site")), None);
+    check_reachable(refs, &mut reader).await
+}
+
+fn unreachable(error: ReachabilityError) -> Vec<(String, String)> {
+    match error {
+        ReachabilityError::Unreachable(failures) => failures,
+        ReachabilityError::Deferred(reason) => {
+            panic!("expected unreachable, got deferred: {reason}")
+        }
+    }
 }
 
 /// Mount a `GET /repos/{owner}/{repo}/contents/{path}/fkst.toml?ref=..` that
@@ -72,7 +97,7 @@ async fn all_reachable_is_ok() {
     mount(&server, &b, 200).await;
 
     let refs = vec![a, b];
-    check_reachable(&refs, &client(), &server.uri(), None)
+    reachable(&server, &refs, None)
         .await
         .expect("all reachable");
 }
@@ -84,7 +109,8 @@ async fn authenticated_fallback_statuses_retry_public_package_reachability() {
         let r = pkg("acme", "public-pkgs", "main", "packages/workflow-dev");
         mount_authenticated_status_then_anonymous_status(&server, &r, status, 200).await;
 
-        check_reachable(&[r], &client(), &server.uri(), Some("reach-token"))
+        let token = tok();
+        reachable(&server, &[r], Some(&token))
             .await
             .unwrap_or_else(|failures| {
                 panic!("auth {status} should fall back anonymously: {failures:?}")
@@ -98,14 +124,12 @@ async fn authenticated_404_followed_by_anonymous_404_stays_not_found() {
     let r = pkg("acme", "missing-pkgs", "main", "packages/missing");
     mount_authenticated_status_then_anonymous_status(&server, &r, 404, 404).await;
 
-    let failures = check_reachable(
-        std::slice::from_ref(&r),
-        &client(),
-        &server.uri(),
-        Some("reach-token"),
-    )
-    .await
-    .expect_err("anonymous 404 remains a genuine not-found");
+    let token = tok();
+    let failures = unreachable(
+        reachable(&server, std::slice::from_ref(&r), Some(&token))
+            .await
+            .expect_err("anonymous 404 remains a genuine not-found"),
+    );
 
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].0, render_ref(&r));
@@ -123,9 +147,11 @@ async fn a_404_ref_is_named_in_the_error() {
     mount(&server, &bad, 404).await;
 
     let refs = vec![bad.clone()];
-    let failures = check_reachable(&refs, &client(), &server.uri(), None)
-        .await
-        .expect_err("must fail");
+    let failures = unreachable(
+        reachable(&server, &refs, None)
+            .await
+            .expect_err("must fail"),
+    );
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].0, render_ref(&bad), "names the bad ref");
     assert!(
@@ -144,9 +170,11 @@ async fn mixed_reports_only_the_unreachable() {
     mount(&server, &bad, 404).await;
 
     let refs = vec![good, bad.clone()];
-    let failures = check_reachable(&refs, &client(), &server.uri(), None)
-        .await
-        .expect_err("one is unreachable");
+    let failures = unreachable(
+        reachable(&server, &refs, None)
+            .await
+            .expect_err("one is unreachable"),
+    );
     assert_eq!(failures.len(), 1, "only the bad ref is reported");
     assert_eq!(failures[0].0, render_ref(&bad));
 }
@@ -158,12 +186,11 @@ async fn a_non_404_status_is_reported_verbatim() {
     mount(&server, &r, 500).await;
 
     let refs = vec![r];
-    let failures = check_reachable(&refs, &client(), &server.uri(), None)
+    let failures = reachable(&server, &refs, None)
         .await
-        .expect_err("500 is a failure");
+        .expect_err("500 is deferred now");
     assert!(
-        failures[0].1.contains("unexpected status"),
-        "reason: {}",
-        failures[0].1
+        matches!(failures, ReachabilityError::Deferred(_)),
+        "server errors should defer instead of flagging invalid: {failures:?}"
     );
 }

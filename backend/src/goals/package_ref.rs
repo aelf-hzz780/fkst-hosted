@@ -113,19 +113,11 @@ fn validate_git_ref(git_ref: &str, raw: &str) -> Result<(), String> {
 /// Enforce the `:path` charset, the no-leading-`/` rule, and the `..`-segment ban
 /// (traversal guard — the entrypoint joins `path` onto the clone root).
 fn validate_package_path(path: &str, raw: &str) -> Result<(), String> {
-    if path.starts_with('/') {
-        return Err(format!(
-            "package ref {raw:?} has a :path {path:?} that must not start with `/`"
-        ));
-    }
+    crate::package_identity::validate_canonical_path_segments(path)
+        .map_err(|reason| format!("package ref {raw:?} has a :path {path:?}: {reason}"))?;
     if !ref_or_path_regex().is_match(path) {
         return Err(format!(
             "package ref {raw:?} has an invalid :path {path:?}: must match ^[A-Za-z0-9_./-]+$"
-        ));
-    }
-    if path.split('/').any(|segment| segment == "..") {
-        return Err(format!(
-            "package ref {raw:?} has a :path {path:?} containing a `..` segment"
         ));
     }
     Ok(())
@@ -178,6 +170,20 @@ mod tests {
         assert!(abs.contains("must not start"), "{abs}");
         let bad_ref = parse_package_ref("o/r@../x:pkg").expect_err("`..` ref must fail");
         assert!(bad_ref.contains(".."), "{bad_ref}");
+    }
+
+    #[test]
+    fn rejects_package_path_aliases() {
+        for raw in [
+            "o/r@dev:packages//a",
+            "o/r@dev:packages/./a",
+            "o/r@dev:packages/a/",
+        ] {
+            assert!(
+                parse_package_ref(raw).is_err(),
+                "must reject non-canonical path alias {raw:?}"
+            );
+        }
     }
 
     #[test]

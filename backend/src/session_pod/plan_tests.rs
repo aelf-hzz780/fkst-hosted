@@ -255,12 +255,65 @@ fn plan_clones_preserves_original_package_root_order_across_workspaces() {
     );
 }
 
+#[test]
+fn plan_clones_rejects_more_than_the_workspace_limit() {
+    let refs: Vec<PackageRef> = (0..=crate::package_identity::MAX_PACKAGE_WORKSPACES)
+        .map(|i| PackageRef {
+            owner: format!("org{i}"),
+            repo: "pkgs".to_string(),
+            git_ref: "main".to_string(),
+            path: "packages/workflow".to_string(),
+        })
+        .collect();
+
+    let err = plan_clones(&refs, Path::new("/runtime"))
+        .expect_err("the pod planner must enforce the workspace cap");
+
+    assert!(
+        err.contains("package workspaces")
+            && err.contains(&crate::package_identity::MAX_PACKAGE_WORKSPACES.to_string()),
+        "error should name the workspace cap: {err}"
+    );
+}
+
+#[test]
+fn plan_clones_rejects_more_than_the_effective_package_limit() {
+    let refs: Vec<PackageRef> = (0..=crate::package_identity::MAX_EFFECTIVE_PACKAGES)
+        .map(|i| PackageRef {
+            owner: "org".to_string(),
+            repo: "pkgs".to_string(),
+            git_ref: "main".to_string(),
+            path: format!("packages/workflow-{i}"),
+        })
+        .collect();
+
+    let err = plan_clones(&refs, Path::new("/runtime"))
+        .expect_err("the pod planner must enforce the package cap");
+
+    assert!(
+        err.contains("package refs")
+            && err.contains(&crate::package_identity::MAX_EFFECTIVE_PACKAGES.to_string()),
+        "error should name the effective package cap: {err}"
+    );
+}
+
 fn grant(issue: u64, implementation_repo: &str, implementation_branch: &str) -> DeliveryGrant {
     DeliveryGrant {
         lifecycle_repo: "acme/site".to_string(),
         lifecycle_issue: issue,
         implementation_repo: implementation_repo.to_string(),
         implementation_branch: implementation_branch.to_string(),
+    }
+}
+
+fn workspace(owner: &str, repo: &str, git_ref: &str, root: &str) -> WorkspaceClone {
+    WorkspaceClone {
+        repo: WorkspaceRepo {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            git_ref: git_ref.to_string(),
+        },
+        root: PathBuf::from(root),
     }
 }
 
@@ -274,9 +327,12 @@ fn delivery_plan_reuses_the_exact_platform_checkout() {
         "acme/site",
         Some("main"),
         Path::new("/runtime/project"),
-        "acme/packages",
-        "fkst-hosted",
-        Path::new("/runtime/platform"),
+        &[workspace(
+            "acme",
+            "packages",
+            "fkst-hosted",
+            "/runtime/platform",
+        )],
         Path::new("/runtime"),
     );
 
@@ -299,9 +355,12 @@ fn delivery_plan_deduplicates_deterministic_additional_checkouts() {
         "acme/site",
         Some("main"),
         Path::new("/runtime/project"),
-        "acme/packages",
-        "fkst-hosted",
-        Path::new("/runtime/platform"),
+        &[workspace(
+            "acme",
+            "packages",
+            "fkst-hosted",
+            "/runtime/platform",
+        )],
         Path::new("/runtime"),
     );
     let second = plan_delivery_checkouts(
@@ -309,9 +368,12 @@ fn delivery_plan_deduplicates_deterministic_additional_checkouts() {
         "acme/site",
         Some("main"),
         Path::new("/runtime/project"),
-        "acme/packages",
-        "fkst-hosted",
-        Path::new("/runtime/platform"),
+        &[workspace(
+            "acme",
+            "packages",
+            "fkst-hosted",
+            "/runtime/platform",
+        )],
         Path::new("/runtime"),
     );
 
@@ -333,15 +395,39 @@ fn delivery_plan_does_not_reuse_a_checkout_on_the_wrong_branch() {
         "acme/site",
         Some("main"),
         Path::new("/runtime/project"),
-        "acme/packages",
-        "fkst-hosted",
-        Path::new("/runtime/platform"),
+        &[workspace(
+            "acme",
+            "packages",
+            "fkst-hosted",
+            "/runtime/platform",
+        )],
         Path::new("/runtime"),
     );
     assert_eq!(plan.clones.len(), 1);
     assert_ne!(
         plan.resolved_grants[0].implementation_root,
         "/runtime/platform"
+    );
+}
+
+#[test]
+fn delivery_plan_reuses_secondary_package_workspace() {
+    let plan = plan_delivery_checkouts(
+        &[grant(41, "acme/market", "main")],
+        "acme/site",
+        Some("main"),
+        Path::new("/runtime/project"),
+        &[
+            workspace("chronoai", "fkst-hosted", "packages", "/runtime/platform"),
+            workspace("acme", "market", "main", "/runtime/platforms/market"),
+        ],
+        Path::new("/runtime"),
+    );
+
+    assert!(plan.clones.is_empty());
+    assert_eq!(
+        plan.resolved_grants[0].implementation_root,
+        "/runtime/platforms/market"
     );
 }
 

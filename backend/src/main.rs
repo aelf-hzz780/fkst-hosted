@@ -554,6 +554,7 @@ async fn spawn_reconciler(
         };
     let http = match reqwest::Client::builder()
         .user_agent("fkst-hosted-api")
+        .timeout(Duration::from_secs(15))
         .build()
     {
         Ok(client) => client,
@@ -673,6 +674,7 @@ impl ReconcileWorkerFactory {
             config: self.config.clone(),
             active_repos: fkst_control_plane::reconcile::new_active_repos(),
             ensured_templates: fkst_control_plane::reconcile::new_ensured_templates(),
+            contents_cache: fkst_control_plane::reconcile::new_github_contents_cache(),
             log_registry: self.log_registry.clone(),
             disposable_environments: self.disposable_environments.clone(),
         }

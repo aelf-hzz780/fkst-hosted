@@ -27,6 +27,7 @@ use crate::goals::trigger_parse::{parse_trigger_issue_body, TriggerSpec};
 use crate::models::RepoRef;
 use crate::reconcile::desired::{config_hash, SessionDef, SessionRegistration};
 use crate::reconcile::effective_packages::resolve_effective_packages;
+use crate::reconcile::github_contents::GitHubContentsReader;
 use crate::reconcile::work_authz::is_work_author_allowed;
 use crate::reconcile::work_labels::{apply_work_label_namespace, resolve_work_label_sets};
 use crate::reconcile::{effective_creator, CreatorResolution, SessionCreator};
@@ -316,9 +317,20 @@ pub(super) async fn create_work_item(
     // Resolve the same effective package + label graph as the reconcile
     // wake-gate. The signed-in user's token can read the public package sources
     // and keeps this mutation independent of any client-supplied label list.
+    let mut contents_reader = GitHubContentsReader::new(
+        &gh.client,
+        &gh.api_base,
+        Some(&token),
+        Some((&owner, &name)),
+        None,
+    );
     let effective =
-        resolve_effective_packages(&gh.client, &gh.api_base, &token, std::slice::from_ref(&reg))
-            .await;
+        resolve_effective_packages(&mut contents_reader, std::slice::from_ref(&reg)).await;
+    if let Some(reason) = effective.deferred {
+        return Err(AppError::Unavailable(format!(
+            "github package metadata temporarily unavailable: {reason}"
+        )));
+    }
     let Some(packages) = effective.by_session.get(&reg.session_id) else {
         let reason = effective
             .demotions
@@ -331,8 +343,13 @@ pub(super) async fn create_work_item(
         )));
     };
     reg.effective_packages = packages.clone();
-    let mut label_sets =
-        resolve_work_label_sets(&gh.client, &gh.api_base, &token, std::slice::from_ref(&reg)).await;
+    let mut label_sets = resolve_work_label_sets(&mut contents_reader, std::slice::from_ref(&reg))
+        .await
+        .map_err(|error| {
+            AppError::Unavailable(format!(
+                "github package work-label metadata temporarily unavailable: {error}"
+            ))
+        })?;
     let logical = label_sets.remove(&reg.session_id).unwrap_or_default();
     let applicable = apply_work_label_namespace(
         &logical,

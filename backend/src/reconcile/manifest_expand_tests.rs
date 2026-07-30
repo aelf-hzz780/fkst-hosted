@@ -8,6 +8,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::{expand_manifest, ManifestError};
 use crate::goals::trigger_parse::PackageRef;
+use crate::reconcile::github_contents::GitHubContentsReader;
 
 /// A distinctive token so the leak-free tests can assert it never surfaces in an
 /// error's `Display`/`Debug`.
@@ -122,13 +123,16 @@ async fn expand(server: &MockServer) -> Result<Vec<PackageRef>, ManifestError> {
 async fn expand_full(
     server: &MockServer,
 ) -> Result<crate::reconcile::manifest_expand::ExpandedManifest, ManifestError> {
-    expand_manifest(
-        &reqwest::Client::new(),
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader = GitHubContentsReader::new(
+        &client,
         &server.uri(),
-        &tok(),
-        &manifest_ref(),
-    )
-    .await
+        Some(&token),
+        Some(("acme", "site")),
+        None,
+    );
+    expand_manifest(&mut reader, &manifest_ref()).await
 }
 
 #[tokio::test]
@@ -326,14 +330,14 @@ async fn missing_manifest_is_not_found() {
 }
 
 #[tokio::test]
-async fn other_http_error_is_a_fetch_error() {
+async fn server_error_defers_manifest_read() {
     let server = MockServer::start().await;
     mount_status(&server, 500).await;
 
     let err = expand(&server).await.expect_err("500 must fail");
     assert!(
-        matches!(err, ManifestError::Fetch(_)),
-        "expected Fetch, got {err:?}"
+        matches!(err, ManifestError::Deferred(_)),
+        "expected Deferred, got {err:?}"
     );
 }
 

@@ -197,18 +197,12 @@ async fn run_substrate(env: &SubstrateEnv) -> Result<ExitCode, String> {
         .await?;
     }
 
-    let platform_repo = format!(
-        "{}/{}",
-        primary_workspace.repo.owner, primary_workspace.repo.repo
-    );
     let delivery_plan = plan_delivery_checkouts(
         &env.delivery_grants,
         &env.repo,
         env.target_branch.as_deref(),
         &project_root,
-        &platform_repo,
-        &primary_workspace.repo.git_ref,
-        &primary_workspace.root,
+        &plan.workspaces,
         runtime_root,
     );
     for checkout in &delivery_plan.clones {

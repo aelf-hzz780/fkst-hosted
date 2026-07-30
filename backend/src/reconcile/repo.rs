@@ -29,6 +29,7 @@ use crate::reconcile::creator::{effective_creator, CreatorResolution, SessionCre
 use crate::reconcile::desired::{plan_repo, plan_trigger_authorization, SessionRegistration};
 use crate::reconcile::effective_packages::EffectivePackages;
 use crate::reconcile::execute::{execute, ReconcileCtx};
+use crate::reconcile::github_contents::GitHubContentsReader;
 use crate::reconcile::pending::{LabelCountPending, PendingWork};
 use crate::reconcile::registry::parse_registration;
 use crate::reconcile::trigger_authz::{
@@ -287,25 +288,37 @@ pub async fn reconcile_repo(
 
     // I7 manifest expand pass (epic #594). Resolve each session's EFFECTIVE package set —
     // its explicit `### Packages` followed by every `### Manifest` reference expanded into
-    // packages (deduped, explicit-first) — using the repo installation token minted above.
-    // FAIL-CLOSED: a session whose manifest cannot be fetched/parsed/validated, or whose
-    // effective set comes out empty, is DEMOTED into `invalid` here (the SAME
-    // flag/comment/auto-clear path as a collision or a missing label) and removed from
-    // `regs` before it can spawn. The resolved set is stamped onto each SURVIVING reg so
-    // every downstream consumer (reachability, package roots, work-label discovery) reads
-    // it. Done BEFORE resolve_work_label_sets so label discovery walks the effective set,
-    // surfacing a manifest package's `[github].work_labels`.
+    // packages (deduped, explicit-first) — using the scoped contents reader. FAIL-CLOSED
+    // only for author-actionable failures: a session whose manifest is missing,
+    // inaccessible, invalid, or whose effective set comes out empty is DEMOTED into
+    // `invalid` here (the SAME flag/comment/auto-clear path as a collision or a missing
+    // label) and removed from `regs` before it can spawn. Transient/rate-limited metadata
+    // reads abort this reconcile pass as `Unavailable`, preserving existing live state.
+    // The resolved set is stamped onto each SURVIVING reg so every downstream consumer
+    // (reachability, package roots, work-label discovery) reads it. Done BEFORE
+    // resolve_work_label_sets so label discovery walks the effective set, surfacing a
+    // manifest package's `[github].work_labels`.
     let EffectivePackages {
         by_session: effective_by_session,
         demotions: manifest_demotions,
         package_env_by_session,
+        deferred: manifest_deferred,
     } = crate::reconcile::effective_packages::resolve_effective_packages(
-        &ctx.http,
-        &ctx.config.github_api_base_url,
-        &token,
+        &mut GitHubContentsReader::new(
+            &ctx.http,
+            &ctx.config.github_api_base_url,
+            Some(&token),
+            Some((&repo.owner, &repo.name)),
+            Some(ctx.contents_cache.clone()),
+        ),
         &regs,
     )
     .await;
+    if let Some(reason) = manifest_deferred {
+        return Err(AppError::Unavailable(format!(
+            "github package manifest metadata temporarily unavailable: {reason}"
+        )));
+    }
     if !manifest_demotions.is_empty() {
         let losers: HashSet<i64> = manifest_demotions.iter().map(|(issue, _)| *issue).collect();
         tracing::info!(
@@ -335,8 +348,22 @@ pub async fn reconcile_repo(
     // immutable per session config), bounding the manifest fetches to one resolve per
     // distinct session config. Walks each session's EFFECTIVE package set (I7), so a
     // manifest's packages' `[github].work_labels` are auto-discovered too.
-    let logical_work_labels_by_session =
-        resolve_work_label_sets(&ctx.http, &ctx.config.github_api_base_url, &token, &regs).await;
+    let logical_work_labels_by_session = resolve_work_label_sets(
+        &mut GitHubContentsReader::new(
+            &ctx.http,
+            &ctx.config.github_api_base_url,
+            Some(&token),
+            Some((&repo.owner, &repo.name)),
+            Some(ctx.contents_cache.clone()),
+        ),
+        &regs,
+    )
+    .await
+    .map_err(|error| {
+        AppError::Unavailable(format!(
+            "github package work-label metadata temporarily unavailable: {error}"
+        ))
+    })?;
 
     // Apply the deployment/provider namespace after package discovery. Trigger bodies
     // and package manifests stay provider-neutral; every GitHub-facing operation below

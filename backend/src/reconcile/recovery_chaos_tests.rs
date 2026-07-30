@@ -2,7 +2,7 @@
 //! no webhook, heartbeat, cluster, or external GitHub state is involved.
 
 use wiremock::matchers::{method, path, query_param};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::recovery_chaos_support::*;
 use crate::reconcile::desired::KillReason;
@@ -297,6 +297,44 @@ async fn source_lookup_transport_error_aborts_before_any_plan_executes() {
         .await
         .expect_err("transport failure aborts the repository pass");
     assert!(error.to_string().contains("fixture branch lookup"));
+    assert!(harness.runtime_ids().is_empty());
+    assert_eq!(harness.ledger.effects(), GithubEffects::default());
+}
+
+#[tokio::test]
+async fn package_metadata_rate_limit_aborts_before_any_plan_executes() {
+    let server = MockServer::start().await;
+    let contents_path = "/repos/acme/tools/contents/pkg/demo/fkst.toml";
+    Mock::given(method("GET"))
+        .and(path(contents_path))
+        .and(query_param("ref", "main"))
+        .and(|request: &Request| request.headers.contains_key("authorization"))
+        .respond_with(ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(contents_path))
+        .and(query_param("ref", "main"))
+        .and(|request: &Request| !request.headers.contains_key("authorization"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("should-not-read"))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let harness = ChaosHarness::new(BackendProfile::Kubernetes, &server.uri(), None);
+    seed_valid(&harness, ("alice", AUTHOR_ID));
+
+    let error = harness
+        .reconcile_repo_result()
+        .await
+        .expect_err("rate-limited package metadata aborts the repository pass");
+
+    assert!(
+        error
+            .to_string()
+            .contains("github package work-label metadata temporarily unavailable"),
+        "error should classify package metadata as temporarily unavailable: {error}"
+    );
     assert!(harness.runtime_ids().is_empty());
     assert_eq!(harness.ledger.effects(), GithubEffects::default());
 }

@@ -48,6 +48,32 @@ async fn mount_reachability_with_auth_fallback(
         .await;
 }
 
+async fn mount_reachability_rate_limit_without_anonymous_retry(
+    server: &MockServer,
+    r: &crate::goals::trigger_parse::PackageRef,
+) {
+    let p = format!(
+        "/repos/{}/{}/contents/{}/fkst.toml",
+        r.owner, r.repo, r.path
+    );
+    Mock::given(method("GET"))
+        .and(path(p.as_str()))
+        .and(query_param("ref", r.git_ref.as_str()))
+        .and(|request: &Request| request.headers.contains_key("authorization"))
+        .respond_with(ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0"))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(p))
+        .and(query_param("ref", r.git_ref.as_str()))
+        .and(|request: &Request| !request.headers.contains_key("authorization"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("should-not-read"))
+        .expect(0)
+        .mount(server)
+        .await;
+}
+
 #[tokio::test]
 async fn spawn_action_routes_to_ensure_session() {
     let backend = Arc::new(FakeSessionBackend::default());
@@ -123,6 +149,43 @@ async fn spawn_reachability_auth_fallback_reaches_ensure_without_flagging_invali
     assert!(
         api.labels_added.lock().unwrap().is_empty(),
         "reachability fallback success must not latch the invalid label"
+    );
+}
+
+#[tokio::test]
+async fn spawn_reachability_rate_limit_defers_without_flagging_invalid() {
+    let server = MockServer::start().await;
+    let backend = Arc::new(FakeSessionBackend::default());
+    let api = Arc::new(RecordingApi::default());
+    let mut ctx = test_ctx_with_github(backend.clone(), tokens(api.clone()));
+    ctx.config.github_api_base_url = server.uri();
+
+    let reg = registration();
+    let repo = reg.repo.clone();
+    mount_reachability_rate_limit_without_anonymous_retry(&server, &reg.effective_packages[0])
+        .await;
+
+    execute(
+        ReconcileAction::Spawn {
+            reg,
+            detected_work_labels: vec!["fkst-run".to_string()],
+        },
+        &repo,
+        &ctx,
+    )
+    .await;
+
+    assert!(
+        backend.ensured.lock().unwrap().is_empty(),
+        "a rate-limited reachability read must defer the spawn"
+    );
+    assert!(
+        api.comments.lock().unwrap().is_empty(),
+        "rate-limit deferral must not call flag_invalid/comment"
+    );
+    assert!(
+        api.labels_added.lock().unwrap().is_empty(),
+        "rate-limit deferral must not latch the invalid label"
     );
 }
 

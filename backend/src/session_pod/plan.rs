@@ -16,6 +16,9 @@ use crate::delivery_grants::{
     DeliveryGrant, DeliveryGrantPolicy, ResolvedDeliveryGrant, SESSION_DELIVERY_GRANTS_ENV,
 };
 use crate::goals::package_ref::{parse_package_ref, PackageRef};
+use crate::package_identity::{
+    validate_workspace_count, PackageRefId, WorkspaceId, MAX_EFFECTIVE_PACKAGES,
+};
 use crate::reserved_env::{is_reserved_env_key, GIT_TRACE_SILENCING_ENV, LLM_ENV_KEY};
 
 use super::creds_helper::GitConfigEntry;
@@ -190,15 +193,12 @@ pub struct DeliveryCheckoutPlan {
 /// Resolve every grant to an exact checkout. Repository comparison follows
 /// GitHub's case-insensitive identity; branches remain case-sensitive. Distinct
 /// repo/branch pairs get one deterministic runtime root and one clone operation.
-#[allow(clippy::too_many_arguments)]
 pub fn plan_delivery_checkouts(
     grants: &[DeliveryGrant],
     lifecycle_repo: &str,
     lifecycle_branch: Option<&str>,
     project_root: &Path,
-    platform_repo: &str,
-    platform_branch: &str,
-    platform_root: &Path,
+    package_workspaces: &[WorkspaceClone],
     runtime_root: &Path,
 ) -> DeliveryCheckoutPlan {
     let mut resolved_grants = Vec::with_capacity(grants.len());
@@ -209,17 +209,14 @@ pub fn plan_delivery_checkouts(
         let root = if checkout_matches(
             &grant.implementation_repo,
             &grant.implementation_branch,
-            platform_repo,
-            Some(platform_branch),
-        ) {
-            platform_root.to_path_buf()
-        } else if checkout_matches(
-            &grant.implementation_repo,
-            &grant.implementation_branch,
             lifecycle_repo,
             lifecycle_branch,
         ) {
             project_root.to_path_buf()
+        } else if let Some(workspace) = matching_package_workspace(package_workspaces, grant)
+            .map(|workspace| workspace.root.clone())
+        {
+            workspace
         } else {
             let identity = format!(
                 "{}\0{}",
@@ -267,6 +264,20 @@ fn checkout_matches(
     repository.eq_ignore_ascii_case(checkout_repo) && checkout_branch == Some(branch)
 }
 
+fn matching_package_workspace<'a>(
+    package_workspaces: &'a [WorkspaceClone],
+    grant: &DeliveryGrant,
+) -> Option<&'a WorkspaceClone> {
+    package_workspaces.iter().find(|workspace| {
+        checkout_matches(
+            &grant.implementation_repo,
+            &grant.implementation_branch,
+            &format!("{}/{}", workspace.repo.owner, workspace.repo.repo),
+            Some(&workspace.repo.git_ref),
+        )
+    })
+}
+
 /// One package workspace repo `(owner, repo, git_ref)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRepo {
@@ -301,21 +312,29 @@ pub fn plan_clones(refs: &[PackageRef], runtime_root: &Path) -> Result<ClonePlan
     if refs.is_empty() {
         return Err("no package refs to plan".to_string());
     }
+    if refs.len() > MAX_EFFECTIVE_PACKAGES {
+        return Err(format!(
+            "session has {} package refs, exceeding the maximum of {MAX_EFFECTIVE_PACKAGES}",
+            refs.len()
+        ));
+    }
 
-    type WorkspaceKey = (String, String, String);
-    let mut seen: BTreeMap<WorkspaceKey, usize> = BTreeMap::new();
+    let mut seen: BTreeMap<WorkspaceId, usize> = BTreeMap::new();
     let mut workspaces: Vec<WorkspaceClone> = Vec::new();
     let mut package_roots = Vec::with_capacity(refs.len());
 
     for candidate in refs {
-        let key = (
-            candidate.owner.to_ascii_lowercase(),
-            candidate.repo.to_ascii_lowercase(),
-            candidate.git_ref.clone(),
-        );
+        let key = PackageRefId::new(
+            &candidate.owner,
+            &candidate.repo,
+            &candidate.git_ref,
+            &candidate.path,
+        )
+        .workspace_id();
         let index = match seen.get(&key) {
             Some(index) => *index,
             None => {
+                validate_workspace_count(workspaces.len() + 1)?;
                 let index = workspaces.len();
                 let root = workspace_root(runtime_root, index, &key);
                 workspaces.push(WorkspaceClone {
@@ -342,11 +361,11 @@ pub fn plan_clones(refs: &[PackageRef], runtime_root: &Path) -> Result<ClonePlan
     })
 }
 
-fn workspace_root(runtime_root: &Path, index: usize, key: &(String, String, String)) -> PathBuf {
+fn workspace_root(runtime_root: &Path, index: usize, key: &WorkspaceId) -> PathBuf {
     if index == 0 {
         return runtime_root.join(PRIMARY_PLATFORM_SUBDIR);
     }
-    let identity = format!("{}\0{}\0{}", key.0, key.1, key.2);
+    let identity = format!("{}\0{}\0{}", key.owner, key.repo, key.git_ref);
     let digest = Sha256::digest(identity.as_bytes());
     let suffix: String = digest
         .iter()

@@ -11,25 +11,23 @@
 //!   "packages": [ "ChronoAIProject/fkst-hosted@packages:packages/workflow-dev", … ] }
 //! ```
 //!
-//! This module FETCHES that JSON (a plain authenticated `contents` fetch, mirroring
-//! [`crate::reconcile::work_labels`]) and VALIDATES it. Unlike work-label discovery,
-//! this is **fail-closed**: a manifest is a required, complete package set, so ANY
-//! failure — unreachable, missing, unparseable, wrong schema version, empty, oversized,
-//! or a single malformed package reference — is a hard [`ManifestError`], never a
-//! silently-empty result. Each `packages` entry is validated with the SAME grammar as
-//! a `### Packages` line ([`parse_package_ref`]), so a manifest cannot smuggle in a
-//! reference the trigger parser would itself reject.
+//! This module FETCHES that JSON through the shared GitHub contents reader and
+//! VALIDATES it. Unlike work-label discovery, author-actionable manifest problems are
+//! **fail-closed**: a missing, inaccessible, unparseable, wrong schema version, empty,
+//! oversized, or malformed package entry becomes a hard [`ManifestError`], never a
+//! silently-empty result. Transient/rate-limited GitHub reads are explicitly
+//! [`ManifestError::Deferred`] so callers preserve current session state. Each
+//! `packages` entry is validated with the SAME grammar as a `### Packages` line
+//! ([`parse_package_ref`]), so a manifest cannot smuggle in a reference the trigger
+//! parser would itself reject.
 //!
-//! Scope boundary: this PR is the module + its tests only. It is NOT yet wired into
-//! `plan_repo`/the reconcile sweep, and it does NOT resolve packages to directories —
-//! that is a later PR. Secret hygiene: [`ManifestError`]'s `Display`/`Debug` never
-//! carry the token, the URL, or transport detail.
+//! Secret hygiene: [`ManifestError`]'s `Display`/`Debug` never carry the token, the
+//! URL, or transport detail.
 
-use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
 use crate::goals::trigger_parse::{parse_package_ref, PackageRef};
-use crate::reconcile::auth_fallback::should_retry_without_auth;
+use crate::reconcile::github_contents::{raw_accept_header, ContentsError, GitHubContentsReader};
 
 /// The only fkst-manifest schema version this expander understands. A manifest
 /// declaring anything else is rejected rather than best-guessed (fail-closed).
@@ -74,12 +72,18 @@ struct FkstManifest {
 /// `Debug`) is **leak-free**: it never embeds the installation token, the fetch URL,
 /// or raw transport detail — only safe context (a status code, the schema version, the
 /// package count, or the offending package index + its grammar reason).
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ManifestError {
-    /// The manifest could not be fetched — a transport failure or a non-404, non-2xx
-    /// HTTP status. Carries only a curated, URL/token-free reason.
+    /// The manifest could not be fetched for an author-actionable reason such as
+    /// access denied or an invalid contents body. Carries only a curated,
+    /// URL/token-free reason.
     #[error("failed to fetch fkst-manifest ({0})")]
     Fetch(String),
+    /// The manifest read was deferred due to a transient upstream failure or a
+    /// rate-limit. This is NOT author-actionable and must not demote/kill a
+    /// session; callers should abort the current reconcile pass and retry later.
+    #[error("fkst-manifest read deferred ({0})")]
+    Deferred(String),
     /// The manifest path returned 404 — there is no manifest file at that ref/path.
     #[error("fkst-manifest not found at the referenced path")]
     NotFound,
@@ -110,22 +114,14 @@ pub enum ManifestError {
 }
 
 /// Fetch the fkst-manifest JSON at `manifest_ref` and expand it into its validated
-/// package list. FAIL-CLOSED: the returned `Vec` is always the manifest's COMPLETE,
-/// well-formed package set — any shortfall is a [`ManifestError`].
-///
-/// `http` is the shared client, `api_base` the GitHub API root, and `token` a
-/// repo-scoped installation (or user) token — mirroring
-/// [`crate::reconcile::work_labels::resolve_work_labels`]. `manifest_ref.path` is the
-/// JSON file path itself (NOT a directory — there is no `/fkst.toml` suffix, unlike a
-/// package reference).
+/// package list. The returned package vector is always the manifest's complete,
+/// well-formed package set. `manifest_ref.path` is the JSON file path itself (NOT a
+/// directory — there is no `/fkst.toml` suffix, unlike a package reference).
 pub async fn expand_manifest(
-    http: &reqwest::Client,
-    api_base: &str,
-    token: &SecretString,
+    reader: &mut GitHubContentsReader<'_>,
     manifest_ref: &PackageRef,
 ) -> Result<ExpandedManifest, ManifestError> {
-    let base = api_base.trim_end_matches('/');
-    let body = fetch_manifest_json(http, base, token, manifest_ref).await?;
+    let body = fetch_manifest_json(reader, manifest_ref).await?;
 
     let manifest: FkstManifest = serde_json::from_str(&body).map_err(|_| ManifestError::Parse)?;
 
@@ -230,63 +226,31 @@ fn app_error_detail(err: crate::error::AppError) -> String {
     }
 }
 
-/// GET the manifest JSON via the GitHub raw `contents` API. Distinguishes the three
-/// fail-closed outcomes: a 404 → [`ManifestError::NotFound`]; any other transport or
-/// non-2xx failure → [`ManifestError::Fetch`] carrying only a safe reason; success →
-/// the raw body text. The transport error itself is discarded so its embedded URL can
-/// never leak.
+/// GET the manifest JSON via the GitHub raw `contents` API. Distinguishes
+/// author-actionable failures (missing/denied/invalid body) from transient upstream
+/// failures (server errors/rate limits). Deferred reads must preserve current
+/// session state rather than demoting the trigger.
 async fn fetch_manifest_json(
-    http: &reqwest::Client,
-    base: &str,
-    token: &SecretString,
+    reader: &mut GitHubContentsReader<'_>,
     manifest_ref: &PackageRef,
 ) -> Result<String, ManifestError> {
-    let PackageRef {
-        owner,
-        repo,
-        git_ref,
-        path,
-    } = manifest_ref;
     // The path IS the .json file — no `/fkst.toml` suffix (that is a package convention).
-    let url = format!("{base}/repos/{owner}/{repo}/contents/{path}");
-    let mut response = manifest_request(http, &url, git_ref, Some(token)).await?;
-    if should_retry_without_auth(response.status()) {
-        response = manifest_request(http, &url, git_ref, None).await?;
-    }
-
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(ManifestError::NotFound);
-    }
-    if !status.is_success() {
-        return Err(ManifestError::Fetch(format!("HTTP {}", status.as_u16())));
-    }
-    response
-        .text()
+    reader
+        .read_raw(manifest_ref, &manifest_ref.path, raw_accept_header())
         .await
-        .map_err(|_| ManifestError::Fetch("body read error".to_string()))
+        .map_err(manifest_read_error)
 }
 
-async fn manifest_request(
-    http: &reqwest::Client,
-    url: &str,
-    git_ref: &str,
-    token: Option<&SecretString>,
-) -> Result<reqwest::Response, ManifestError> {
-    let request = http
-        .get(url)
-        .query(&[("ref", git_ref)])
-        // `raw` returns the file bytes directly rather than the base64 envelope.
-        .header(reqwest::header::ACCEPT, "application/vnd.github.raw")
-        .header(reqwest::header::USER_AGENT, "fkst-hosted-api");
-    let request = match token {
-        Some(token) => request.bearer_auth(token.expose_secret()),
-        None => request,
-    };
-    request
-        .send()
-        .await
-        .map_err(|_| ManifestError::Fetch("transport error".to_string()))
+fn manifest_read_error(error: ContentsError) -> ManifestError {
+    match error {
+        ContentsError::NotFound => ManifestError::NotFound,
+        ContentsError::AccessDenied => ManifestError::Fetch("access denied".to_string()),
+        ContentsError::InvalidBody(reason) => ManifestError::Fetch(reason),
+        ContentsError::Transient(reason) => ManifestError::Deferred(reason),
+        ContentsError::RateLimited { retry_after_secs } => {
+            ManifestError::Deferred(format!("rate limited; retry after {retry_after_secs}s"))
+        }
+    }
 }
 
 #[cfg(test)]

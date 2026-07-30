@@ -1,0 +1,108 @@
+//! Canonical package and workspace identities shared by the control plane and
+//! the in-pod substrate launcher.
+//!
+//! Package refs are authored as `owner/repo@ref:path`. GitHub repository identity
+//! is case-insensitive, while refs and repo-relative paths are case-sensitive.
+//! Keeping that rule in one module prevents the reconciler from deduping by one
+//! identity while the pod planner clones by another.
+
+use std::collections::BTreeSet;
+
+/// Maximum distinct `(owner, repo, git_ref)` package workspaces a single session
+/// may clone.
+pub const MAX_PACKAGE_WORKSPACES: usize = 64;
+
+/// Maximum concrete package refs passed to one supervised session after manifest
+/// expansion and dedupe.
+pub const MAX_EFFECTIVE_PACKAGES: usize = 256;
+
+/// Maximum manifest references one trigger can name. Each manifest can fan out
+/// into package refs, so this bounds expansion work before the first network read.
+pub const MAX_MANIFEST_REFS: usize = 16;
+
+/// Maximum package `fkst.toml` nodes visited while discovering transitive
+/// `[event_deps]` work labels for one session.
+pub const MAX_WORK_LABEL_NODES: usize = 256;
+
+/// Full package identity for dedupe/cache purposes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackageRefId {
+    pub owner: String,
+    pub repo: String,
+    pub git_ref: String,
+    pub path: String,
+}
+
+impl PackageRefId {
+    pub fn new(owner: &str, repo: &str, git_ref: &str, path: &str) -> Self {
+        Self {
+            owner: owner.to_ascii_lowercase(),
+            repo: repo.to_ascii_lowercase(),
+            git_ref: git_ref.to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    pub fn workspace_id(&self) -> WorkspaceId {
+        WorkspaceId {
+            owner: self.owner.clone(),
+            repo: self.repo.clone(),
+            git_ref: self.git_ref.clone(),
+        }
+    }
+}
+
+/// Clone workspace identity: one checkout per distinct repo/ref.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkspaceId {
+    pub owner: String,
+    pub repo: String,
+    pub git_ref: String,
+}
+
+impl WorkspaceId {
+    pub fn new(owner: &str, repo: &str, git_ref: &str) -> Self {
+        PackageRefId::new(owner, repo, git_ref, "").workspace_id()
+    }
+}
+
+/// Reject non-canonical package paths that would alias to the same checkout root
+/// through filesystem or URL normalization (`packages//a`, `packages/./a`,
+/// `packages/a/`). `..` is also rejected here so both parser surfaces can share
+/// the same traversal guard.
+pub fn validate_canonical_path_segments(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("the path must not be empty");
+    }
+    if path.starts_with('/') {
+        return Err("the path must not start with `/`");
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            return Err("the path must not contain empty path segments");
+        }
+        if segment == "." {
+            return Err("the path must not contain `.` path segments");
+        }
+        if segment == ".." {
+            return Err("the path must not contain a `..` path segment");
+        }
+    }
+    Ok(())
+}
+
+pub fn workspace_count(ids: impl IntoIterator<Item = PackageRefId>) -> usize {
+    ids.into_iter()
+        .map(|id| id.workspace_id())
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+pub fn validate_workspace_count(count: usize) -> Result<(), String> {
+    if count > MAX_PACKAGE_WORKSPACES {
+        return Err(format!(
+            "effective package set touches {count} package workspaces, exceeding the maximum of {MAX_PACKAGE_WORKSPACES}"
+        ));
+    }
+    Ok(())
+}

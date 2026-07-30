@@ -1,9 +1,9 @@
 //! Tests for the I7 effective-package resolution: expand each session's `### Manifest`
 //! references and merge them (deduped, explicit-first) with its explicit `### Packages`,
-//! over a mocked GitHub contents API. Covers the effective-set rule, fail-closed demotion
-//! (expansion failure / empty union), the per-pass fetch-once cache, byte-identical
-//! behavior for a manifest-free session, and that a manifest-only package contributes its
-//! `[github].work_labels` to work-label discovery.
+//! over a mocked GitHub contents API. Covers the effective-set rule,
+//! author-actionable demotion vs transient deferral, the per-pass fetch-once cache,
+//! byte-identical behavior for a manifest-free session, and that a manifest-only
+//! package contributes its `[github].work_labels` to work-label discovery.
 
 use std::collections::BTreeMap;
 
@@ -15,7 +15,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::{resolve_effective_packages, MAX_EFFECTIVE_PACKAGE_WORKSPACES, NO_PACKAGES_DETAIL};
 use crate::goals::trigger_parse::PackageRef;
 use crate::models::RepoRef;
+use crate::package_identity::{MAX_EFFECTIVE_PACKAGES, MAX_MANIFEST_REFS};
 use crate::reconcile::desired::{SessionDef, SessionRegistration};
+use crate::reconcile::github_contents::GitHubContentsReader;
 use crate::reconcile::work_labels::resolve_work_labels;
 
 fn pkg(owner: &str, repo: &str, git_ref: &str, path: &str) -> PackageRef {
@@ -121,7 +123,16 @@ async fn mount_status(server: &MockServer, m: &PackageRef, status: u16) {
 }
 
 async fn resolve(server: &MockServer, regs: &[SessionRegistration]) -> super::EffectivePackages {
-    resolve_effective_packages(&reqwest::Client::new(), &server.uri(), &tok(), regs).await
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader = GitHubContentsReader::new(
+        &client,
+        &server.uri(),
+        Some(&token),
+        Some(("acme", "site")),
+        None,
+    );
+    resolve_effective_packages(&mut reader, regs).await
 }
 
 #[tokio::test]
@@ -271,7 +282,7 @@ async fn expansion_failure_demotes_with_a_reason() {
 }
 
 #[tokio::test]
-async fn one_bad_manifest_does_not_taint_a_sibling_session() {
+async fn transient_manifest_failure_defers_without_tainting_a_sibling_session() {
     let server = MockServer::start().await;
     let good = pkg("acme", "manifests", "main", "good.json");
     let bad = pkg("acme", "manifests", "main", "bad.json");
@@ -296,9 +307,16 @@ async fn one_bad_manifest_does_not_taint_a_sibling_session() {
     );
     assert!(!out.by_session.contains_key("s2"));
     assert_eq!(
-        out.demotions.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-        vec![2],
-        "only the session with the bad manifest is demoted"
+        out.demotions,
+        Vec::<(i64, String)>::new(),
+        "a transient upstream failure must not demote any session"
+    );
+    assert!(
+        out.deferred
+            .as_deref()
+            .is_some_and(|reason| reason.contains("read deferred")),
+        "the pass is deferred with a safe reason: {:?}",
+        out.deferred
     );
 }
 
@@ -384,6 +402,68 @@ async fn many_packages_sharing_one_workspace_do_not_trip_the_workspace_limit() {
 }
 
 #[tokio::test]
+async fn manifest_reference_limit_demotes_before_fetching() {
+    let server = MockServer::start().await; // never queried — the cap is pre-fetch
+    let manifests: Vec<PackageRef> = (0..=MAX_MANIFEST_REFS)
+        .map(|i| pkg("acme", "manifests", "main", &format!("m{i}.json")))
+        .collect();
+    let regs = vec![reg("s1", 9, vec![], manifests)];
+    let out = resolve(&server, &regs).await;
+
+    assert!(!out.by_session.contains_key("s1"));
+    assert_eq!(out.demotions.len(), 1);
+    assert_eq!(out.demotions[0].0, 9);
+    assert!(
+        out.demotions[0].1.contains("manifest reference set")
+            && out.demotions[0].1.contains(&MAX_MANIFEST_REFS.to_string()),
+        "reason should name the manifest-ref cap: {}",
+        out.demotions[0].1
+    );
+}
+
+#[tokio::test]
+async fn effective_package_limit_demotes_after_dedupe() {
+    let server = MockServer::start().await; // never queried — explicit package-only case
+    let packages = same_workspace_packages(MAX_EFFECTIVE_PACKAGES + 1);
+    let regs = vec![reg("s1", 10, packages, vec![])];
+    let out = resolve(&server, &regs).await;
+
+    assert!(!out.by_session.contains_key("s1"));
+    assert_eq!(out.demotions.len(), 1);
+    assert_eq!(out.demotions[0].0, 10);
+    assert!(
+        out.demotions[0].1.contains("effective package set")
+            && out.demotions[0]
+                .1
+                .contains(&MAX_EFFECTIVE_PACKAGES.to_string()),
+        "reason should name the effective package cap: {}",
+        out.demotions[0].1
+    );
+}
+
+#[tokio::test]
+async fn dedupe_folds_owner_and_repo_case_but_preserves_first_occurrence() {
+    let server = MockServer::start().await;
+    let manifest = pkg("acme", "manifests", "main", "case.json");
+    mount_manifest_json(
+        &server,
+        &manifest,
+        manifest_body(1, &["acme/pkgs@main:packages/shared"]),
+    )
+    .await;
+
+    let explicit = pkg("Acme", "Pkgs", "main", "packages/shared");
+    let regs = vec![reg("s1", 1, vec![explicit.clone()], vec![manifest])];
+    let out = resolve(&server, &regs).await;
+
+    assert_eq!(
+        out.by_session.get("s1"),
+        Some(&vec![explicit]),
+        "GitHub owner/repo identity is case-insensitive, while first occurrence spelling is preserved"
+    );
+}
+
+#[tokio::test]
 async fn a_shared_manifest_is_fetched_once_per_pass() {
     let server = MockServer::start().await;
     let manifest = pkg("acme", "manifests", "main", "m.json");
@@ -439,8 +519,18 @@ async fn a_manifest_package_contributes_its_work_labels() {
     let out = resolve(&server, &regs).await;
     let effective = out.by_session.get("s1").expect("resolved").clone();
 
-    let labels =
-        resolve_work_labels(&reqwest::Client::new(), &server.uri(), &tok(), &effective).await;
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader = GitHubContentsReader::new(
+        &client,
+        &server.uri(),
+        Some(&token),
+        Some(("acme", "site")),
+        None,
+    );
+    let labels = resolve_work_labels(&mut reader, &effective)
+        .await
+        .expect("work labels resolve");
     assert!(
         labels.contains("fkst-from-manifest"),
         "a package reachable only via the manifest contributes its work labels: {labels:?}"
@@ -480,8 +570,7 @@ async fn trigger_package_env_overrides_the_manifest_per_key() {
             .collect(),
     );
 
-    let resolved =
-        resolve_effective_packages(&reqwest::Client::new(), &server.uri(), &tok(), &[reg]).await;
+    let resolved = resolve(&server, &[reg]).await;
 
     let env = &resolved.package_env_by_session["s1"]["github-devloop"];
     assert_eq!(
@@ -506,8 +595,7 @@ async fn a_manifest_free_session_keeps_its_trigger_package_env() {
             .collect(),
     );
 
-    let resolved =
-        resolve_effective_packages(&reqwest::Client::new(), &server.uri(), &tok(), &[reg]).await;
+    let resolved = resolve(&server, &[reg]).await;
 
     assert_eq!(
         resolved.package_env_by_session["s1"]["github-devloop"]["FKST_DEVLOOP_AUTO_REFINE_MAX"],
@@ -547,8 +635,7 @@ async fn a_manifest_and_trigger_key_conflict_demotes_instead_of_killing_the_pod(
         .collect(),
     );
 
-    let resolved =
-        resolve_effective_packages(&reqwest::Client::new(), &server.uri(), &tok(), &[reg]).await;
+    let resolved = resolve(&server, &[reg]).await;
 
     assert!(
         !resolved.package_env_by_session.contains_key("s1"),
@@ -595,8 +682,7 @@ async fn the_first_manifest_wins_a_cross_manifest_key_collision() {
     .await;
 
     let reg = reg("s1", 1, vec![], vec![first, second]);
-    let resolved =
-        resolve_effective_packages(&reqwest::Client::new(), &server.uri(), &tok(), &[reg]).await;
+    let resolved = resolve(&server, &[reg]).await;
 
     assert_eq!(
         resolved.package_env_by_session["s1"]["github-devloop"]["FKST_DEVLOOP_MAX_INFLIGHT"], "1",

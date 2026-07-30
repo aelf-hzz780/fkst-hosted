@@ -16,7 +16,6 @@
 //! (the Job launcher + webhook trigger) is untouched.
 
 pub mod announce;
-mod auth_fallback;
 pub mod automerge;
 pub mod branches;
 // Pure work-label collision backstop (R4a): demotes the lower-priority of two active
@@ -31,6 +30,7 @@ pub mod desired;
 pub mod effective_packages;
 pub mod execute;
 mod execute_comments;
+pub mod github_contents;
 pub mod hashing;
 // Pure three-tier authorization for on-demand session-log downloads (author /
 // per-issue `### Log Access Allowlist` allow-list / global admins). No I/O; consumed by the
@@ -204,6 +204,8 @@ pub type EnsuredTemplates =
 pub fn new_ensured_templates() -> EnsuredTemplates {
     std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
 }
+
+pub use github_contents::{new_github_contents_cache, GitHubContentsCache};
 
 /// A clonable handle for enqueuing repositories onto the reconcile queue. The
 /// webhook (PR6), the sweep, and the full-resync all push `RepoKey`s through this;

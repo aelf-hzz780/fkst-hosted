@@ -12,6 +12,7 @@ use secrecy::SecretString;
 use crate::error::AppError;
 use crate::reconcile::desired::SessionRegistration;
 use crate::reconcile::effective_packages::resolve_effective_packages;
+use crate::reconcile::github_contents::GitHubContentsReader;
 use crate::reconcile::work_labels::{apply_work_label_namespace, resolve_work_label_sets};
 use crate::routes::dashboard::{DashboardGithub, IssueWithMeta};
 
@@ -37,7 +38,19 @@ pub(super) async fn work_issues_by_session(
     regs: &mut [SessionRegistration],
     work_label_namespace: Option<&str>,
 ) -> Result<WorkProjection, AppError> {
-    let effective = resolve_effective_packages(&gh.client, &gh.api_base, token, regs).await;
+    let mut contents_reader = GitHubContentsReader::new(
+        &gh.client,
+        &gh.api_base,
+        Some(token),
+        Some((owner, repo)),
+        None,
+    );
+    let effective = resolve_effective_packages(&mut contents_reader, regs).await;
+    if let Some(reason) = effective.deferred {
+        return Err(AppError::Unavailable(format!(
+            "github package metadata temporarily unavailable: {reason}"
+        )));
+    }
     let mut resolved_regs = Vec::with_capacity(regs.len());
     for reg in regs {
         let Some(packages) = effective.by_session.get(&reg.session_id) else {
@@ -59,8 +72,13 @@ pub(super) async fn work_issues_by_session(
         resolved_regs.push(reg.clone());
     }
 
-    let logical_labels_by_session =
-        resolve_work_label_sets(&gh.client, &gh.api_base, token, &resolved_regs).await;
+    let logical_labels_by_session = resolve_work_label_sets(&mut contents_reader, &resolved_regs)
+        .await
+        .map_err(|error| {
+            AppError::Unavailable(format!(
+                "github package work-label metadata temporarily unavailable: {error}"
+            ))
+        })?;
     let mut labels_by_session = HashMap::new();
     let mut effective_regs = Vec::with_capacity(resolved_regs.len());
     for reg in resolved_regs {

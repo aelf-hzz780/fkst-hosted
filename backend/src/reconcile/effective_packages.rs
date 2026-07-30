@@ -17,14 +17,16 @@
 //! both explicitly and via a manifest survives ONCE, in its explicit position
 //! (explicit-first).
 //!
-//! ## Fail-closed
+//! ## Fail-closed vs deferred
 //!
 //! A manifest is a required, complete package set. If ANY of a session's manifests fails
-//! to fetch/parse/validate ([`expand_manifest`] errors), OR the resulting effective union
-//! is empty, the session is DEMOTED: its `(trigger_issue, reason)` marker is returned for
-//! the driver to fold into the planner's `invalid` input — the SAME flag/comment/
-//! auto-clear path as a work-label collision or a missing label. A manifest-free session
-//! can never fail here (its effective set is just its explicit packages).
+//! with an author-actionable error, OR the resulting effective union is empty, the
+//! session is DEMOTED: its `(trigger_issue, reason)` marker is returned for the driver
+//! to fold into the planner's `invalid` input — the SAME flag/comment/auto-clear path
+//! as a work-label collision or a missing label. A transient/rate-limited contents read
+//! is DEFERRED instead: callers abort the current reconcile pass and preserve live
+//! state. A manifest-free session can never fail here (its effective set is just its
+//! explicit packages).
 //!
 //! Secret hygiene: the demote reason carries only the public `owner/repo@ref:path`
 //! rendering + [`crate::reconcile::manifest_expand::ManifestError`]'s leak-free `Display`
@@ -32,16 +34,19 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use secrecy::SecretString;
-
 use crate::goals::trigger_parse::PackageRef;
+use crate::package_identity::{
+    validate_workspace_count, workspace_count, PackageRefId, MAX_EFFECTIVE_PACKAGES,
+    MAX_MANIFEST_REFS, MAX_PACKAGE_WORKSPACES,
+};
 use crate::reconcile::desired::SessionRegistration;
-use crate::reconcile::manifest_expand::expand_manifest;
+use crate::reconcile::github_contents::GitHubContentsReader;
+use crate::reconcile::manifest_expand::{expand_manifest, ManifestError};
 use crate::reconcile::reachability::render_ref;
 
-/// The identity a package/manifest reference is deduped + cached by: its full
-/// `(owner, repo, ref, path)` tuple.
-type RefKey = (String, String, String, String);
+/// The identity a package/manifest reference is deduped + cached by: its canonical
+/// full `(owner, repo, ref, path)` tuple.
+type RefKey = PackageRefId;
 
 /// The demote reason when a session ends up with NO packages at all — neither an inline
 /// `### Packages` line nor a manifest that expanded into any. The post-expansion guard
@@ -57,33 +62,11 @@ pub const NO_PACKAGES_DETAIL: &str =
 /// after manifest expansion + full-ref dedupe and before pod creation, keeps explicit
 /// packages plus multiple manifests from creating an application-unbounded number of
 /// sequential workspace clones.
-pub const MAX_EFFECTIVE_PACKAGE_WORKSPACES: usize = 64;
+pub const MAX_EFFECTIVE_PACKAGE_WORKSPACES: usize = MAX_PACKAGE_WORKSPACES;
 
 /// Project a reference into its dedup/cache key.
 fn ref_key(r: &PackageRef) -> RefKey {
-    (
-        r.owner.clone(),
-        r.repo.clone(),
-        r.git_ref.clone(),
-        r.path.clone(),
-    )
-}
-
-/// Project a package reference into the pod planner's workspace clone identity.
-/// Owner/repo are case-insensitive on GitHub; branch/ref names are not.
-fn workspace_key(r: &PackageRef) -> (String, String, String) {
-    (
-        r.owner.to_ascii_lowercase(),
-        r.repo.to_ascii_lowercase(),
-        r.git_ref.clone(),
-    )
-}
-
-fn workspace_count(refs: &[PackageRef]) -> usize {
-    refs.iter()
-        .map(workspace_key)
-        .collect::<BTreeSet<_>>()
-        .len()
+    PackageRefId::new(&r.owner, &r.repo, &r.git_ref, &r.path)
 }
 
 /// The outcome of resolving every registration's effective package set for one pass.
@@ -99,6 +82,10 @@ pub struct EffectivePackages {
     /// that resolved cleanly. Manifest-supplied defaults merged with the trigger's
     /// own `### Package Env`, the trigger winning PER KEY (see [`merge_package_env`]).
     pub package_env_by_session: HashMap<String, crate::goals::package_env::PackageEnv>,
+    /// A non-author-actionable upstream failure (rate-limit/transient). When set,
+    /// callers must abort the current pass without demoting sessions or executing
+    /// plan actions from partial metadata.
+    pub deferred: Option<String>,
 }
 
 /// Resolve the effective package set for each registration, fetching + expanding its
@@ -108,9 +95,7 @@ pub struct EffectivePackages {
 /// result — success or failure — is cached by reference), so a manifest shared across
 /// sessions, or repeated within a session, never re-fetches.
 pub async fn resolve_effective_packages(
-    http: &reqwest::Client,
-    api_base: &str,
-    token: &SecretString,
+    reader: &mut GitHubContentsReader<'_>,
     regs: &[SessionRegistration],
 ) -> EffectivePackages {
     // Cache each distinct manifest reference's expansion (Ok packages / Err reason) so a
@@ -118,20 +103,25 @@ pub async fn resolve_effective_packages(
     // own leak-free message (without the per-ref prefix, which is re-added per session).
     let mut cache: HashMap<
         RefKey,
-        Result<crate::reconcile::manifest_expand::ExpandedManifest, String>,
+        Result<crate::reconcile::manifest_expand::ExpandedManifest, ManifestError>,
     > = HashMap::new();
     let mut by_session: HashMap<String, Vec<PackageRef>> = HashMap::new();
     let mut package_env_by_session: HashMap<String, crate::goals::package_env::PackageEnv> =
         HashMap::new();
     let mut demotions: Vec<(i64, String)> = Vec::new();
+    let mut deferred = None;
 
     for reg in regs {
-        match expand_one(http, api_base, token, reg, &mut cache).await {
+        match expand_one(reader, reg, &mut cache).await {
             Ok((effective, package_env)) => {
                 by_session.insert(reg.session_id.clone(), effective);
                 package_env_by_session.insert(reg.session_id.clone(), package_env);
             }
-            Err(reason) => demotions.push((reg.trigger_issue, reason)),
+            Err(ExpandFailure::Demote(reason)) => demotions.push((reg.trigger_issue, reason)),
+            Err(ExpandFailure::Deferred(reason)) => {
+                deferred = Some(reason);
+                break;
+            }
         }
     }
     // Sort so the driver's fold into `invalid` is order-independent (determinism), like
@@ -141,20 +131,31 @@ pub async fn resolve_effective_packages(
         by_session,
         demotions,
         package_env_by_session,
+        deferred,
     }
 }
 
-/// Compute ONE registration's effective set, or `Err(reason)` when fail-closed.
+enum ExpandFailure {
+    Demote(String),
+    Deferred(String),
+}
+
+/// Compute ONE registration's effective set, or classify the failure as a demotion
+/// vs a deferred pass.
 async fn expand_one(
-    http: &reqwest::Client,
-    api_base: &str,
-    token: &SecretString,
+    reader: &mut GitHubContentsReader<'_>,
     reg: &SessionRegistration,
     cache: &mut HashMap<
         RefKey,
-        Result<crate::reconcile::manifest_expand::ExpandedManifest, String>,
+        Result<crate::reconcile::manifest_expand::ExpandedManifest, ManifestError>,
     >,
-) -> Result<(Vec<PackageRef>, crate::goals::package_env::PackageEnv), String> {
+) -> Result<(Vec<PackageRef>, crate::goals::package_env::PackageEnv), ExpandFailure> {
+    if reg.def.manifest_refs.len() > MAX_MANIFEST_REFS {
+        return Err(ExpandFailure::Demote(format!(
+            "manifest reference set has {} entries, exceeding the maximum of {MAX_MANIFEST_REFS}",
+            reg.def.manifest_refs.len()
+        )));
+    }
     // Explicit packages first (author order); then each manifest's expansion appended in
     // manifest order (in-file order preserved within each expansion).
     let mut effective: Vec<PackageRef> = reg.def.packages.clone();
@@ -166,9 +167,7 @@ async fn expand_one(
         let resolved = match cache.get(&key) {
             Some(cached) => cached.clone(),
             None => {
-                let result = expand_manifest(http, api_base, token, manifest_ref)
-                    .await
-                    .map_err(|err| err.to_string());
+                let result = expand_manifest(reader, manifest_ref).await;
                 cache.insert(key, result.clone());
                 result
             }
@@ -181,9 +180,22 @@ async fn expand_one(
             }
             // Fail-closed: a manifest a session names but that cannot be expanded demotes
             // the whole session. The reason names the offending manifest + its cause.
-            Err(reason) => {
+            Err(ManifestError::Deferred(reason)) => {
                 let detail = format!(
-                    "manifest {} could not be expanded: {reason}",
+                    "manifest {} read deferred: {reason}",
+                    render_ref(manifest_ref)
+                );
+                tracing::warn!(
+                    session_id = %reg.session_id,
+                    trigger_issue = reg.trigger_issue,
+                    detail = %detail,
+                    "reconcile: manifest expansion deferred; preserving current session state"
+                );
+                return Err(ExpandFailure::Deferred(detail));
+            }
+            Err(error) => {
+                let detail = format!(
+                    "manifest {} could not be expanded: {error}",
                     render_ref(manifest_ref)
                 );
                 tracing::info!(
@@ -192,8 +204,14 @@ async fn expand_one(
                     detail = %detail,
                     "reconcile: manifest expansion failed; demoting session to invalid"
                 );
-                return Err(detail);
+                return Err(ExpandFailure::Demote(detail));
             }
+        }
+        if effective.len() > MAX_EFFECTIVE_PACKAGES {
+            return Err(ExpandFailure::Demote(format!(
+                "effective package set has {} entries before dedupe, exceeding the maximum of {MAX_EFFECTIVE_PACKAGES}",
+                effective.len()
+            )));
         }
     }
 
@@ -204,18 +222,20 @@ async fn expand_one(
     for package in effective {
         if seen.insert(ref_key(&package)) {
             deduped.push(package);
+            if deduped.len() > MAX_EFFECTIVE_PACKAGES {
+                return Err(ExpandFailure::Demote(format!(
+                    "effective package set has {} entries, exceeding the maximum of {MAX_EFFECTIVE_PACKAGES}",
+                    deduped.len()
+                )));
+            }
         }
     }
 
     if deduped.is_empty() {
-        return Err(NO_PACKAGES_DETAIL.to_string());
+        return Err(ExpandFailure::Demote(NO_PACKAGES_DETAIL.to_string()));
     }
-    let workspaces = workspace_count(&deduped);
-    if workspaces > MAX_EFFECTIVE_PACKAGE_WORKSPACES {
-        return Err(format!(
-            "effective package set touches {workspaces} package workspaces, exceeding the maximum of {MAX_EFFECTIVE_PACKAGE_WORKSPACES}"
-        ));
-    }
+    let workspaces = workspace_count(deduped.iter().map(ref_key));
+    validate_workspace_count(workspaces).map_err(ExpandFailure::Demote)?;
     tracing::debug!(
         session_id = %reg.session_id,
         explicit = reg.def.packages.len(),
@@ -232,10 +252,10 @@ async fn expand_one(
     merge_package_env(&mut package_env, reg.def.package_env.clone(), true);
 
     if let Some((key, first, second)) = conflicting_package_env_key(&package_env) {
-        return Err(format!(
+        return Err(ExpandFailure::Demote(format!(
             "package env sets {key} under both `#### {first}` and `#### {second}`: a key may \
              be configured by only one package"
-        ));
+        )));
     }
 
     Ok((deduped, package_env))

@@ -37,6 +37,7 @@ use crate::reconcile::execute_comments::{
     config_rejected_comment, env_not_ready_comment, env_verify_failed_comment,
     flag_invalid_comment, invalid_refs_comment, trigger_unauthorized_comment,
 };
+use crate::reconcile::github_contents::GitHubContentsReader;
 use crate::reconcile::reachability;
 use crate::reconcile::retire::retire_work_issues;
 use crate::reconcile::work_labels::{apply_work_label_namespace, WorkLabelError};
@@ -84,6 +85,9 @@ pub struct ReconcileCtx {
     /// version-aware template reconcile to one GitHub round-trip per repo per
     /// (version, TTL) so it is a cheap no-op on the vast majority of reconciles.
     pub ensured_templates: crate::reconcile::EnsuredTemplates,
+    /// TTL cache shared by manifest expansion, work-label discovery, and package
+    /// reachability contents reads across reconcile sweeps.
+    pub contents_cache: crate::reconcile::GitHubContentsCache,
     /// The shared `session_id -> log-access context` registry the reconciler upserts
     /// each sweep so the identity-gated log-download endpoint can reverse a
     /// `session_id` to its authorization context. A cheap `Arc`-backed handle.
@@ -234,32 +238,46 @@ async fn spawn_session(
     let owner_repo = format!("{}/{}", reg.repo.owner, reg.repo.name);
 
     // 1. Reachability: every EFFECTIVE package ref (explicit ∪ manifest-expanded, I7)
-    //    must resolve on public GitHub. A failure flags the trigger issue (comment +
-    //    latch label) and skips the spawn. The probe is authenticated with the repo's
-    //    installation token (best-effort mint; falls back to unauthenticated) so a large
-    //    package closure across repeated reconciles rides the 5000/hour token budget, not
-    //    the 60/hour per-IP one.
+    //    must resolve on GitHub. Author-actionable failures flag the trigger issue
+    //    (comment + latch label) and skip the spawn. Transient/rate-limited reads defer
+    //    the pass without mutating issue state or pod state. The shared contents reader
+    //    uses the target repo installation token where scoped and only falls back
+    //    anonymously for out-of-scope package repos where GitHub may hide public content
+    //    from that token.
     let reach_token = ctx.github.token_for_repo(&owner_repo, None).await.ok();
-    if let Err(bad) = reachability::check_reachable(
-        &reg.effective_packages,
+    let mut contents_reader = GitHubContentsReader::new(
         &ctx.http,
         &ctx.config.github_api_base_url,
-        reach_token.as_ref().map(|t| t.expose_secret()),
-    )
-    .await
+        reach_token.as_ref(),
+        Some((&reg.repo.owner, &reg.repo.name)),
+        Some(ctx.contents_cache.clone()),
+    );
+    if let Err(error) =
+        reachability::check_reachable(&reg.effective_packages, &mut contents_reader).await
     {
-        tracing::info!(
-            session_id = %reg.session_id,
-            unreachable = bad.len(),
-            "reconcile spawn: package refs unreachable; flagging invalid, not spawning"
-        );
-        flag_invalid(
-            &ctx.github,
-            &owner_repo,
-            reg.trigger_issue,
-            &invalid_refs_comment(&bad),
-        )
-        .await;
+        match error {
+            reachability::ReachabilityError::Unreachable(bad) => {
+                tracing::info!(
+                    session_id = %reg.session_id,
+                    unreachable = bad.len(),
+                    "reconcile spawn: package refs unreachable; flagging invalid, not spawning"
+                );
+                flag_invalid(
+                    &ctx.github,
+                    &owner_repo,
+                    reg.trigger_issue,
+                    &invalid_refs_comment(&bad),
+                )
+                .await;
+            }
+            reachability::ReachabilityError::Deferred(reason) => {
+                tracing::warn!(
+                    session_id = %reg.session_id,
+                    reason = %reason,
+                    "reconcile spawn: package reachability deferred; preserving current state"
+                );
+            }
+        }
         return;
     }
 

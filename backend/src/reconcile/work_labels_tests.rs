@@ -11,6 +11,8 @@ use super::{
     validate_work_label_namespace, GITHUB_LABEL_NAME_MAX_CHARS,
 };
 use crate::goals::trigger_parse::PackageRef;
+use crate::package_identity::MAX_WORK_LABEL_NODES;
+use crate::reconcile::github_contents::GitHubContentsReader;
 
 fn pkg(owner: &str, repo: &str, git_ref: &str, path: &str) -> PackageRef {
     PackageRef {
@@ -23,6 +25,24 @@ fn pkg(owner: &str, repo: &str, git_ref: &str, path: &str) -> PackageRef {
 
 fn tok() -> SecretString {
     SecretString::from("t".to_string())
+}
+
+async fn resolve(
+    server: &MockServer,
+    packages: &[PackageRef],
+) -> std::collections::BTreeSet<String> {
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader = GitHubContentsReader::new(
+        &client,
+        &server.uri(),
+        Some(&token),
+        Some(("acme", "site")),
+        None,
+    );
+    resolve_work_labels(&mut reader, packages)
+        .await
+        .expect("work labels resolve")
 }
 
 #[test]
@@ -61,10 +81,8 @@ async fn unions_declared_labels_across_packages() {
     )
     .await;
 
-    let labels = resolve_work_labels(
-        &reqwest::Client::new(),
-        &server.uri(),
-        &tok(),
+    let labels = resolve(
+        &server,
         &[
             pkg("o", "r", "main", "packages/workflow-security"),
             pkg("o", "r", "main", "packages/workflow-writer"),
@@ -124,13 +142,7 @@ async fn authenticated_fallback_statuses_retry_public_package_manifest_read() {
         )
         .await;
 
-        let labels = resolve_work_labels(
-            &reqwest::Client::new(),
-            &server.uri(),
-            &tok(),
-            &[pkg("o", "r", "main", "packages/workflow-dev")],
-        )
-        .await;
+        let labels = resolve(&server, &[pkg("o", "r", "main", "packages/workflow-dev")]).await;
 
         assert!(
             labels.contains("fkst-dev"),
@@ -148,13 +160,7 @@ async fn authenticated_404_followed_by_anonymous_404_contributes_nothing() {
     mount_authenticated_status_then_anonymous_manifest(&server, repo_path, "main", 404, 404, None)
         .await;
 
-    let labels = resolve_work_labels(
-        &reqwest::Client::new(),
-        &server.uri(),
-        &tok(),
-        &[pkg("o", "r", "main", "packages/workflow-dev")],
-    )
-    .await;
+    let labels = resolve(&server, &[pkg("o", "r", "main", "packages/workflow-dev")]).await;
 
     assert!(
         labels.is_empty(),
@@ -188,13 +194,7 @@ async fn resolves_event_deps_transitively() {
     )
     .await;
 
-    let labels = resolve_work_labels(
-        &reqwest::Client::new(),
-        &server.uri(),
-        &tok(),
-        &[pkg("o", "r", "dev", "packages/workflow-dev")],
-    )
-    .await;
+    let labels = resolve(&server, &[pkg("o", "r", "dev", "packages/workflow-dev")]).await;
 
     // Diamond (both root and github-proxy depend on security-adapter) is fetched
     // once and both transitive labels surface.
@@ -216,10 +216,8 @@ async fn missing_or_sectionless_manifests_contribute_nothing() {
     .await;
     // The other package path is not mounted → 404, contributes nothing (no panic).
 
-    let labels = resolve_work_labels(
-        &reqwest::Client::new(),
-        &server.uri(),
-        &tok(),
+    let labels = resolve(
+        &server,
         &[
             pkg("o", "r", "main", "packages/plain"),
             pkg("o", "r", "main", "packages/missing"),
@@ -228,6 +226,27 @@ async fn missing_or_sectionless_manifests_contribute_nothing() {
     .await;
 
     assert!(labels.is_empty());
+}
+
+#[tokio::test]
+async fn work_label_discovery_defers_when_the_package_graph_exceeds_the_node_limit() {
+    let server = MockServer::start().await;
+    let packages: Vec<PackageRef> = (0..=MAX_WORK_LABEL_NODES)
+        .map(|i| pkg("o", "r", "main", &format!("packages/node-{i}")))
+        .collect();
+
+    let client = reqwest::Client::new();
+    let token = tok();
+    let mut reader =
+        GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
+    let err = resolve_work_labels(&mut reader, &packages)
+        .await
+        .expect_err("over-limit package graph defers the pass");
+
+    assert!(
+        err.to_string().contains(&MAX_WORK_LABEL_NODES.to_string()),
+        "error should name the work-label node cap: {err}"
+    );
 }
 
 #[test]

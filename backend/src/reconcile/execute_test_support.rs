@@ -329,6 +329,7 @@ pub(crate) fn test_ctx_with_github(
         config: Config::default(),
         active_repos: crate::reconcile::new_active_repos(),
         ensured_templates: crate::reconcile::new_ensured_templates(),
+        contents_cache: crate::reconcile::new_github_contents_cache(),
         log_registry: LogAccessRegistry::new(),
         disposable_environments: Default::default(),
     }

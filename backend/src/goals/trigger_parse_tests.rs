@@ -457,6 +457,23 @@ fn package_ref_leading_slash_in_path_is_422_naming_the_value() {
 }
 
 #[test]
+fn package_ref_path_aliases_are_422_naming_the_value() {
+    for raw in [
+        "o/r@dev:packages//a",
+        "o/r@dev:packages/./a",
+        "o/r@dev:packages/a/",
+    ] {
+        let msg = err_message(&body_with_package(raw));
+        assert!(msg.contains("Packages"), "must name the section: {msg}");
+        assert!(msg.contains(raw), "must echo the value: {msg}");
+        assert!(
+            msg.contains("path"),
+            "must flag the path as non-canonical: {msg}"
+        );
+    }
+}
+
+#[test]
 fn package_ref_illegal_space_char_is_422_naming_the_value() {
     let msg = err_message(&body_with_package("o/r@dev:bad path"));
     assert!(msg.contains("Packages"), "must name the section: {msg}");

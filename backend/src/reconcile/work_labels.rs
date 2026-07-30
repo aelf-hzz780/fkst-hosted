@@ -12,18 +12,19 @@
 //! trigger's explicit work label) has an open issue — so a package's own label
 //! wakes the session without the operator restating it in the trigger issue.
 //!
-//! Reads are best-effort and tolerant: an unreachable manifest or a package
-//! without a `[github]` section simply contributes nothing. Everything is a plain
-//! authenticated `contents` fetch + a lenient TOML parse — no engine, no Lua.
+//! Reads are best-effort for author-controlled absence: an unreachable manifest or
+//! a package without a `[github]` section simply contributes nothing. GitHub
+//! transient/rate-limit responses are not collapsed into "no label"; they defer the
+//! reconcile pass so live session state is preserved.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
 use crate::goals::trigger_parse::PackageRef;
-use crate::reconcile::auth_fallback::should_retry_without_auth;
+use crate::package_identity::{PackageRefId, MAX_WORK_LABEL_NODES};
 use crate::reconcile::desired::SessionRegistration;
+use crate::reconcile::github_contents::{raw_accept_header, ContentsError, GitHubContentsReader};
 
 /// GitHub's maximum label-name length, measured in Unicode scalar values.
 pub const GITHUB_LABEL_NAME_MAX_CHARS: usize = 50;
@@ -195,41 +196,33 @@ struct EventDeps {
 }
 
 /// Resolve the union of `[github].work_labels` declared across `packages` and
-/// their transitive `[event_deps]` closure. Never errors: unreachable or
-/// unparseable manifests contribute nothing (the wake-gate degrades to the
-/// trigger's explicit label). `api_base` is the GitHub API root; `token` is a
-/// repo-scoped installation (or user) token.
+/// their transitive `[event_deps]` closure. Unreachable or unparseable manifests
+/// contribute nothing (the wake-gate degrades to the trigger's explicit label);
+/// transient/rate-limited reads return [`WorkLabelDiscoveryError::Deferred`].
 pub async fn resolve_work_labels(
-    http: &reqwest::Client,
-    api_base: &str,
-    token: &SecretString,
+    reader: &mut GitHubContentsReader<'_>,
     packages: &[PackageRef],
-) -> BTreeSet<String> {
-    let base = api_base.trim_end_matches('/');
+) -> Result<BTreeSet<String>, WorkLabelDiscoveryError> {
     let mut labels: BTreeSet<String> = BTreeSet::new();
     // Visited/worklist keyed by (owner, repo, git_ref, path) so a diamond in the
     // event-dep graph is fetched once and a cycle terminates.
-    let mut visited: BTreeSet<(String, String, String, String)> = BTreeSet::new();
-    let mut worklist: Vec<(String, String, String, String)> = packages
-        .iter()
-        .map(|p| {
-            (
-                p.owner.clone(),
-                p.repo.clone(),
-                p.git_ref.clone(),
-                p.path.clone(),
-            )
-        })
-        .collect();
+    let mut visited: BTreeSet<PackageRefId> = BTreeSet::new();
+    let mut worklist: Vec<PackageRef> = packages.to_vec();
 
     while let Some(node) = worklist.pop() {
-        if !visited.insert(node.clone()) {
+        let node_id = PackageRefId::new(&node.owner, &node.repo, &node.git_ref, &node.path);
+        if !visited.insert(node_id) {
             continue;
         }
-        let (owner, repo, git_ref, path) = &node;
-        let Some(manifest) = fetch_manifest(http, base, token, owner, repo, git_ref, path).await
-        else {
-            continue;
+        if visited.len() > MAX_WORK_LABEL_NODES {
+            return Err(WorkLabelDiscoveryError::Deferred(format!(
+                "work-label discovery touched more than {MAX_WORK_LABEL_NODES} package nodes"
+            )));
+        }
+        let manifest = match fetch_manifest(reader, &node).await {
+            Ok(Some(manifest)) => manifest,
+            Ok(None) => continue,
+            Err(error) => return Err(WorkLabelDiscoveryError::Deferred(error.to_string())),
         };
         for label in manifest.github.work_labels {
             let trimmed = label.trim();
@@ -244,15 +237,15 @@ pub async fn resolve_work_labels(
             if name.is_empty() {
                 continue;
             }
-            worklist.push((
-                owner.clone(),
-                repo.clone(),
-                git_ref.clone(),
-                format!("packages/{name}"),
-            ));
+            worklist.push(PackageRef {
+                owner: node.owner.clone(),
+                repo: node.repo.clone(),
+                git_ref: node.git_ref.clone(),
+                path: format!("packages/{name}"),
+            });
         }
     }
-    labels
+    Ok(labels)
 }
 
 /// Resolve every registration's complete work-label set: its explicit
@@ -264,18 +257,16 @@ pub async fn resolve_work_labels(
 /// hash for the duration of this call so sessions with identical immutable
 /// package configuration do not repeat the same GitHub contents reads.
 pub async fn resolve_work_label_sets(
-    http: &reqwest::Client,
-    api_base: &str,
-    token: &SecretString,
+    reader: &mut GitHubContentsReader<'_>,
     regs: &[SessionRegistration],
-) -> HashMap<String, Vec<String>> {
+) -> Result<HashMap<String, Vec<String>>, WorkLabelDiscoveryError> {
     let mut discovered_cache: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     for reg in regs {
         let discovered = match discovered_cache.get(&reg.config_hash) {
             Some(set) => set.clone(),
             None => {
-                let set = resolve_work_labels(http, api_base, token, &reg.effective_packages).await;
+                let set = resolve_work_labels(reader, &reg.effective_packages).await?;
                 discovered_cache.insert(reg.config_hash.clone(), set.clone());
                 set
             }
@@ -286,53 +277,28 @@ pub async fn resolve_work_label_sets(
         }
         out.insert(reg.session_id.clone(), labels.into_iter().collect());
     }
-    out
+    Ok(out)
 }
 
 /// Fetch + parse one package's `fkst.toml` via the GitHub raw contents API.
-/// `None` on any failure (transport, non-2xx, or unparseable TOML).
+/// `Ok(None)` on author-controlled non-presence/invalid TOML; `Err` on
+/// transient/rate-limited reads that must not be collapsed into "no label".
 async fn fetch_manifest(
-    http: &reqwest::Client,
-    base: &str,
-    token: &SecretString,
-    owner: &str,
-    repo: &str,
-    git_ref: &str,
-    path: &str,
-) -> Option<Manifest> {
-    let url = format!("{base}/repos/{owner}/{repo}/contents/{path}/fkst.toml");
-    let mut response = package_manifest_request(http, &url, git_ref, Some(token))
-        .await
-        .ok()?;
-    if should_retry_without_auth(response.status()) {
-        response = package_manifest_request(http, &url, git_ref, None)
-            .await
-            .ok()?;
+    reader: &mut GitHubContentsReader<'_>,
+    package: &PackageRef,
+) -> Result<Option<Manifest>, ContentsError> {
+    let path = format!("{}/fkst.toml", package.path);
+    match reader.read_raw(package, &path, raw_accept_header()).await {
+        Ok(body) => Ok(toml::from_str::<Manifest>(&body).ok()),
+        Err(error) if error.is_deferred() => Err(error),
+        Err(_) => Ok(None),
     }
-    if !response.status().is_success() {
-        return None;
-    }
-    let body = response.text().await.ok()?;
-    toml::from_str::<Manifest>(&body).ok()
 }
 
-async fn package_manifest_request(
-    http: &reqwest::Client,
-    url: &str,
-    git_ref: &str,
-    token: Option<&SecretString>,
-) -> Result<reqwest::Response, reqwest::Error> {
-    let request = http
-        .get(url)
-        .query(&[("ref", git_ref)])
-        // `raw` returns the file bytes directly rather than the base64 envelope.
-        .header(reqwest::header::ACCEPT, "application/vnd.github.raw")
-        .header(reqwest::header::USER_AGENT, "fkst-hosted-api");
-    let request = match token {
-        Some(token) => request.bearer_auth(token.expose_secret()),
-        None => request,
-    };
-    request.send().await
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WorkLabelDiscoveryError {
+    #[error("{0}")]
+    Deferred(String),
 }
 
 #[cfg(test)]
