@@ -9,6 +9,7 @@ use crate::github_app::GithubAppError;
 use crate::goals::trigger_parse::PackageRef;
 use crate::models::{GithubActor, RepoRef};
 use crate::reconcile::desired::{SessionDef, SessionRegistration};
+use crate::reconcile::work_issue_snapshot::WorkIssueSnapshot;
 
 struct FakeListing {
     count: Result<u64, GithubAppError>,
@@ -253,6 +254,20 @@ async fn empty_label_set_never_calls_github() {
     let token = SecretString::from("ghs_x".to_string());
     let result = LabelCountPending::new(&listing, &token)
         .has_pending(42, &repo(), &[], &registration(), &access(""))
+        .await
+        .unwrap();
+    assert!(!result);
+    assert_eq!(listing.count_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(listing.list_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn snapshot_pending_handles_32_empty_labels_without_search() {
+    let listing = FakeListing::ok(1, vec![issue(7, "alice", &["alice"])]);
+    let labels: Vec<String> = (0..32).map(|i| format!("fkst-work-{i}")).collect();
+    let snapshot = WorkIssueSnapshot::from_issues(Vec::new());
+    let result = SnapshotPending::new(&snapshot, None)
+        .has_pending(42, &repo(), &labels, &registration(), &access(""))
         .await
         .unwrap();
     assert!(!result);

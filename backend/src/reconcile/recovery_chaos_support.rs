@@ -196,6 +196,23 @@ impl GithubLedger {
 
 #[async_trait]
 impl GithubListing for GithubLedger {
+    async fn list_open_issues(
+        &self,
+        _token: &SecretString,
+        _owner: &str,
+        _repo: &str,
+    ) -> Result<Vec<IssueSummary>, GithubAppError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .issues
+            .values()
+            .filter(|issue| issue.state == "open")
+            .cloned()
+            .collect())
+    }
+
     async fn list_issues_by_label(
         &self,
         _token: &SecretString,

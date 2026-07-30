@@ -25,6 +25,8 @@ use crate::models::{GithubActor, RepoRef};
 
 /// Request timeout for every listing call (mirrors `api.rs`).
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+pub const MAX_OPEN_ISSUE_PAGES: usize = 10;
+pub const MAX_OPEN_WORK_ISSUES: usize = MAX_OPEN_ISSUE_PAGES * 100;
 
 /// A trimmed GitHub issue carrying only the fields the Model B reconciler needs
 /// (number, labels, state, assignees, author). GitHub's issues endpoint returns
@@ -203,6 +205,21 @@ struct RawPermission {
 /// [`super::GithubAppTokens`] path and passes them in.)
 #[async_trait]
 pub trait GithubListing: Send + Sync {
+    /// `GET /repos/{owner}/{repo}/issues?state=open&per_page=100`, following
+    /// bounded `Link` pagination. Pull requests are excluded. This is the
+    /// preferred repo-level snapshot primitive; callers should filter labels,
+    /// assignees, and authors locally instead of spending one Search request per
+    /// work label.
+    async fn list_open_issues(
+        &self,
+        token: &SecretString,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Vec<IssueSummary>, GithubAppError> {
+        let _ = (token, owner, repo);
+        unimplemented!("list_open_issues is only implemented by the HTTP transport")
+    }
+
     /// `GET /repos/{owner}/{repo}/issues?labels=<label>&state=open&per_page=100`,
     /// following `Link` pagination to exhaustion. Pull requests (which the issues
     /// endpoint also returns) are excluded. Installation-token auth.
@@ -411,6 +428,47 @@ impl HttpGithubListing {
         Ok(out)
     }
 
+    async fn list_open_issues_query(
+        &self,
+        token: &SecretString,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Vec<IssueSummary>, GithubAppError> {
+        let mut url = format!("{}/repos/{owner}/{repo}/issues", self.api_base);
+        let mut query = Some(vec![("state", "open"), ("per_page", "100")]);
+        let mut out = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            pages = pages.saturating_add(1);
+            if pages > MAX_OPEN_ISSUE_PAGES {
+                return Err(GithubAppError::Http(format!(
+                    "list_open_issues exceeded the maximum of {MAX_OPEN_ISSUE_PAGES} pages"
+                )));
+            }
+            let (page, next): (Vec<RawIssue>, _) = self
+                .get_page(&url, token, query.as_deref(), "list_open_issues")
+                .await?;
+            out.extend(
+                page.into_iter()
+                    .filter(|raw| raw.pull_request.is_none())
+                    .map(RawIssue::into_summary),
+            );
+            if out.len() > MAX_OPEN_WORK_ISSUES {
+                return Err(GithubAppError::Http(format!(
+                    "list_open_issues exceeded the maximum of {MAX_OPEN_WORK_ISSUES} issues"
+                )));
+            }
+            match next {
+                Some(next_url) => {
+                    url = next_url;
+                    query = None;
+                }
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
     async fn count_open_issues_with_label_query(
         &self,
         token: &SecretString,
@@ -439,6 +497,15 @@ impl HttpGithubListing {
 
 #[async_trait]
 impl GithubListing for HttpGithubListing {
+    async fn list_open_issues(
+        &self,
+        token: &SecretString,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Vec<IssueSummary>, GithubAppError> {
+        self.list_open_issues_query(token, owner, repo).await
+    }
+
     async fn list_issues_by_label(
         &self,
         token: &SecretString,

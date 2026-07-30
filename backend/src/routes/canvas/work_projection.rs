@@ -5,14 +5,16 @@
 //! `### Manifest`. Canvas reads must use that same set; otherwise a valid manifest-only
 //! session runs work that the dashboard cannot display.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use secrecy::SecretString;
 
 use crate::error::AppError;
 use crate::reconcile::desired::SessionRegistration;
 use crate::reconcile::effective_packages::resolve_effective_packages;
-use crate::reconcile::github_contents::{GitHubContentsCache, GitHubContentsReader};
+use crate::reconcile::github_contents::{
+    validate_public_metadata_repo_pass_budget, GitHubContentsCache, GitHubContentsReader,
+};
 use crate::reconcile::work_labels::{
     apply_work_label_namespace, resolve_work_label_sets, WorkLabelSets,
 };
@@ -46,6 +48,15 @@ pub(super) async fn work_issues_by_session(
     work_label_namespace: Option<&str>,
     metadata_reads: WorkMetadataReads<'_>,
 ) -> Result<WorkProjection, AppError> {
+    validate_public_metadata_repo_pass_budget(
+        regs.len(),
+        metadata_reads.public_read_token.is_some(),
+    )
+    .map_err(|reason| {
+        AppError::Unavailable(format!(
+            "github public package metadata admission rejected before HTTP: {reason}"
+        ))
+    })?;
     let mut contents_reader = GitHubContentsReader::new(
         &gh.client,
         &gh.api_base,
@@ -129,31 +140,24 @@ pub(super) async fn work_issues_by_session(
         }
     }
 
-    // Several sessions can share package configuration, and one issue can carry more
-    // than one effective label. Fetch each label once, then deduplicate per session.
-    let all_labels: BTreeSet<&str> = labels_by_session
-        .values()
-        .flatten()
-        .map(String::as_str)
-        .collect();
-    let mut issues_by_label: HashMap<String, Vec<IssueWithMeta>> = HashMap::new();
-    for label in all_labels {
-        let issues = gh.issues_by_label_all(token, owner, repo, label).await?;
-        issues_by_label.insert(label.to_string(), issues);
-    }
+    // Several sessions can share package configuration, and one issue can carry
+    // more than one effective label. Fetch the repo issue snapshot once, then
+    // filter locally; this avoids spending one GitHub request per work label.
+    let has_any_work_label = labels_by_session.values().any(|labels| !labels.is_empty());
+    let repo_issues = if has_any_work_label {
+        gh.issues_all(token, owner, repo, "all").await?
+    } else {
+        Vec::new()
+    };
 
     let mut projected = HashMap::new();
     for reg in effective_regs {
         let mut seen = HashSet::new();
         let mut issues = Vec::new();
         if let Some(labels) = labels_by_session.get(&reg.session_id) {
-            for label in labels {
-                if let Some(label_issues) = issues_by_label.get(label) {
-                    for issue in label_issues {
-                        if seen.insert(issue.summary.number) {
-                            issues.push(issue.clone());
-                        }
-                    }
+            for issue in &repo_issues {
+                if issue_matches_any_label(issue, labels) && seen.insert(issue.summary.number) {
+                    issues.push(issue.clone());
                 }
             }
         }
@@ -165,5 +169,13 @@ pub(super) async fn work_issues_by_session(
     Ok(WorkProjection {
         issues_by_session: projected,
         labels_by_session,
+    })
+}
+
+fn issue_matches_any_label(issue: &IssueWithMeta, labels: &[String]) -> bool {
+    issue.summary.labels.iter().any(|issue_label| {
+        labels
+            .iter()
+            .any(|label| issue_label.eq_ignore_ascii_case(label))
     })
 }

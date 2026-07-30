@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use k8s_openapi::chrono::Utc;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
@@ -136,6 +136,16 @@ async fn repo_sessions_assembles_the_full_detail() {
         .and(path("/repos/acme/site/issues"))
         .and(query_param("labels", "site-build"))
         .and(query_param("state", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            issue_json(8, "work", &["site-build"], "open"),
+            issue_json(9, "done work", &["site-build"], "closed"),
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/site/issues"))
+        .and(query_param("state", "all"))
+        .and(query_param_is_missing("labels"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
             issue_json(8, "work", &["site-build"], "open"),
             issue_json(9, "done work", &["site-build"], "closed"),
@@ -388,6 +398,21 @@ acme/manifests@main:bundles/default.json\n";
         .and(path("/repos/acme/site/issues"))
         .and(query_param("labels", "fkst-security"))
         .and(query_param("state", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            issue_json(
+                3,
+                "implemented work",
+                &["fkst-dev", "fkst-security"],
+                "closed"
+            ),
+            issue_json(4, "security work", &["fkst-security"], "open")
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/site/issues"))
+        .and(query_param("state", "all"))
+        .and(query_param_is_missing("labels"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
             issue_json(
                 3,

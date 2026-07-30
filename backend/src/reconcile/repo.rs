@@ -29,11 +29,16 @@ use crate::reconcile::creator::{effective_creator, CreatorResolution, SessionCre
 use crate::reconcile::desired::{plan_repo, plan_trigger_authorization, SessionRegistration};
 use crate::reconcile::effective_packages::EffectivePackages;
 use crate::reconcile::execute::{execute, ReconcileCtx};
-use crate::reconcile::github_contents::GitHubContentsReader;
-use crate::reconcile::pending::{LabelCountPending, PendingWork};
+use crate::reconcile::github_contents::{
+    validate_public_metadata_repo_pass_budget, GitHubContentsReader,
+};
+use crate::reconcile::pending::{PendingWork, SnapshotPending};
 use crate::reconcile::registry::parse_registration;
 use crate::reconcile::trigger_authz::{
     check_trigger_creator, TriggerAuthzCache, TriggerGateDecision,
+};
+use crate::reconcile::work_issue_snapshot::{
+    WorkIssueSnapshot, MAX_UNIQUE_WORK_LABELS_PER_REPO_PASS,
 };
 use crate::reconcile::work_labels::{
     apply_work_label_namespace, resolve_work_label_sets, WorkLabelSets,
@@ -53,6 +58,53 @@ struct ClassifiedTriggers {
     /// from registrations because a passed trigger may later be demoted by parsing,
     /// manifest, label, or collision validation and must still clear an old auth latch.
     authorized_issues: HashSet<i64>,
+}
+
+fn enforce_repo_work_label_cap(
+    regs: &mut Vec<SessionRegistration>,
+    work_labels_by_session: &HashMap<String, Vec<String>>,
+) -> Vec<(i64, String)> {
+    let mut seen = HashSet::new();
+    let mut losers = HashSet::new();
+    let mut ordered: Vec<&SessionRegistration> = regs.iter().collect();
+    ordered.sort_by_key(|reg| reg.trigger_issue);
+
+    for reg in ordered {
+        let labels = work_labels_by_session
+            .get(&reg.session_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let new_labels = labels
+            .iter()
+            .map(|label| label.to_ascii_lowercase())
+            .filter(|label| !seen.contains(label))
+            .count();
+        if seen.len().saturating_add(new_labels) > MAX_UNIQUE_WORK_LABELS_PER_REPO_PASS {
+            losers.insert(reg.trigger_issue);
+            continue;
+        }
+        for label in labels {
+            seen.insert(label.to_ascii_lowercase());
+        }
+    }
+
+    if losers.is_empty() {
+        return Vec::new();
+    }
+    regs.retain(|reg| !losers.contains(&reg.trigger_issue));
+    let mut demotions: Vec<_> = losers
+        .into_iter()
+        .map(|issue| {
+            (
+                issue,
+                format!(
+                    "repo work-label set exceeds the maximum of {MAX_UNIQUE_WORK_LABELS_PER_REPO_PASS} unique labels"
+                ),
+            )
+        })
+        .collect();
+    demotions.sort_by_key(|(issue, _)| *issue);
+    demotions
 }
 
 /// Apply the deployment access policy (to the issue AUTHOR and to the resolved
@@ -288,6 +340,16 @@ pub async fn reconcile_repo(
     // upsert; carries only public metadata (ids + the allow-list), never a token.
     record_log_contexts(ctx, &regs);
 
+    validate_public_metadata_repo_pass_budget(
+        regs.len(),
+        ctx.config.github_public_read_token.is_some(),
+    )
+    .map_err(|reason| {
+        AppError::Unavailable(format!(
+            "github public package metadata admission rejected before HTTP: {reason}"
+        ))
+    })?;
+
     // I7 manifest expand pass (epic #594). Resolve each session's EFFECTIVE package set —
     // its explicit `### Packages` followed by every `### Manifest` reference expanded into
     // packages (deduped, explicit-first) — using the scoped contents reader. FAIL-CLOSED
@@ -462,6 +524,17 @@ pub async fn reconcile_repo(
         regs.retain(|reg| !losers.contains(&reg.trigger_issue));
         invalid.extend(collisions);
     }
+    let aggregate_work_label_demotions =
+        enforce_repo_work_label_cap(&mut regs, &effective_work_labels_by_session);
+    if !aggregate_work_label_demotions.is_empty() {
+        tracing::info!(
+            owner_repo = %owner_repo,
+            demoted = aggregate_work_label_demotions.len(),
+            max_unique_work_labels = MAX_UNIQUE_WORK_LABELS_PER_REPO_PASS,
+            "reconcile: repo work-label budget exceeded; demoting later trigger(s)"
+        );
+        invalid.extend(aggregate_work_label_demotions);
+    }
 
     // Validate each source branch in the snapshot phase so a missing ref uses
     // the durable invalid latch (one comment, then automatic recovery). Any
@@ -518,21 +591,31 @@ pub async fn reconcile_repo(
     )
     .await;
 
+    let has_work_issue_labels = regs.iter().any(|reg| {
+        effective_work_labels_by_session
+            .get(&reg.session_id)
+            .is_some_and(|labels| !labels.is_empty())
+    });
+    let work_issue_snapshot = if has_work_issue_labels {
+        WorkIssueSnapshot::fetch(ctx.listing.as_ref(), &token, repo).await?
+    } else {
+        WorkIssueSnapshot::from_issues(Vec::new())
+    };
+
     // Best-effort, non-failing: give each open WORK issue (one carrying a session's
     // work label) a visible, fkst-owned "picked up" acknowledgment — a work issue is
     // otherwise often silent from GitHub's side, so the author has no signal it was
     // claimed. Mirrors the announce latch (comment + durable label), reuses the token
     // minted above, and gates on ≥1 registration; a failure here never aborts the
     // reconcile.
-    crate::reconcile::work_ack::ack_open_work_issues_with_bot(
+    crate::reconcile::work_ack::ack_open_work_issues_from_snapshot(
         &ctx.github,
-        ctx.listing.as_ref(),
-        &token,
         repo,
         &regs,
         &effective_work_labels_by_session,
         &ctx.config.access,
         cfg.github_bot_login.as_deref(),
+        &work_issue_snapshot,
     )
     .await;
 
@@ -548,11 +631,7 @@ pub async fn reconcile_repo(
     //    every label its packages auto-declare (`[github].work_labels`, resolved
     //    transitively over `[event_deps]`). So a session wakes on any of its packages'
     //    own labels without the operator restating them in the trigger issue.
-    let gate = LabelCountPending::new_with_bot_login(
-        ctx.listing.as_ref(),
-        &token,
-        cfg.github_bot_login.as_deref(),
-    );
+    let gate = SnapshotPending::new(&work_issue_snapshot, cfg.github_bot_login.as_deref());
     let mut pending: HashMap<String, bool> = HashMap::new();
     for reg in &regs {
         let labels = effective_work_labels_by_session

@@ -2,7 +2,7 @@
 //! tests of the pure media/kind/content-type helpers.
 
 use axum::http::StatusCode;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::media::{
@@ -69,6 +69,20 @@ async fn mount_trigger_and_work(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/repos/acme/site/issues"))
         .and(query_param("labels", "site-build"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([issue_json(
+                8,
+                "work",
+                &["site-build"],
+                "open"
+            ),])),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/site/issues"))
+        .and(query_param("state", "all"))
+        .and(query_param_is_missing("labels"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(serde_json::json!([issue_json(
                 8,
@@ -275,6 +289,20 @@ acme/manifests@main:bundles/default.json\n";
         .and(path("/repos/acme/site/issues"))
         .and(query_param("labels", "fkst-dev"))
         .and(query_param("state", "all"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([issue_json(
+                3,
+                "implemented work",
+                &["fkst-dev"],
+                "closed"
+            )])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/site/issues"))
+        .and(query_param("state", "all"))
+        .and(query_param_is_missing("labels"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(serde_json::json!([issue_json(
                 3,

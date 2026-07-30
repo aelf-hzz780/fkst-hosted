@@ -52,6 +52,54 @@ fn issue_metadata_projection_copies_only_authorization_fields() {
 // ---- list_issues_by_label -------------------------------------------------
 
 #[tokio::test]
+async fn list_open_issues_uses_repo_issues_endpoint_without_search_or_label_query() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/site/issues"))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .and(query_param("state", "open"))
+        .and(query_param("per_page", "100"))
+        .and(query_param_is_missing("labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "number": 7,
+                "title": "Do the thing",
+                "body": "",
+                "labels": [{ "name": "fkst-run" }],
+                "state": "open",
+                "assignees": [{ "login": "alice" }],
+                "user": { "login": "carol", "id": 4242 }
+            },
+            {
+                "number": 8,
+                "title": "A PR, not an issue",
+                "labels": [{ "name": "fkst-run" }],
+                "state": "open",
+                "assignees": [],
+                "user": { "login": "dave", "id": 5 },
+                "pull_request": { "url": "https://example/pulls/8" }
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let issues = listing(&server.uri())
+        .list_open_issues(&tok(), "acme", "site")
+        .await
+        .expect("ok");
+
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].number, 7);
+}
+
+#[tokio::test]
 async fn list_issues_maps_fields_and_sends_label_state_query() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

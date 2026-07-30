@@ -57,6 +57,7 @@ pub mod work_ack;
 // configured GitHub App as a system principal. Consumed unconditionally by the
 // pending gate + the work-ack reject surface.
 pub mod work_authz;
+pub mod work_issue_snapshot;
 pub mod work_labels;
 
 // Shared executor/loop test fixtures (the recording GitHub transport, the ctx

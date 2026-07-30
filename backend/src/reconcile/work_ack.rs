@@ -15,6 +15,7 @@ use crate::models::RepoRef;
 use crate::reconcile::desired::SessionRegistration;
 use crate::reconcile::routing::{route_work_issue, WorkRouting};
 use crate::reconcile::work_authz::is_work_author_allowed_with_bot;
+use crate::reconcile::work_issue_snapshot::WorkIssueSnapshot;
 
 use super::{WORK_PICKED_UP_LABEL, WORK_UNAUTHORIZED_LABEL, WORK_UNROUTED_LABEL};
 
@@ -92,42 +93,59 @@ pub async fn ack_open_work_issues_with_bot(
     if regs.is_empty() {
         return;
     }
+    let snapshot = match WorkIssueSnapshot::fetch(listing, token, repo).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(
+                owner = %repo.owner,
+                name = %repo.name,
+                error = %error,
+                "work-ack: open work issue snapshot failed; will retry next reconcile"
+            );
+            return;
+        }
+    };
+    ack_open_work_issues_from_snapshot(
+        github,
+        repo,
+        regs,
+        work_labels_by_session,
+        global_admins,
+        github_bot_login,
+        &snapshot,
+    )
+    .await;
+}
 
-    let mut unique_labels = Vec::new();
+#[allow(clippy::too_many_arguments)]
+pub async fn ack_open_work_issues_from_snapshot(
+    github: &GithubAppTokens,
+    repo: &RepoRef,
+    regs: &[SessionRegistration],
+    work_labels_by_session: &HashMap<String, Vec<String>>,
+    global_admins: &AccessPolicy,
+    github_bot_login: Option<&str>,
+    snapshot: &WorkIssueSnapshot,
+) {
+    if regs.is_empty() {
+        return;
+    }
+
+    let mut all_labels = Vec::new();
+    let mut seen_issues = HashSet::new();
     let mut seen_labels = HashSet::new();
     for reg in regs {
         for label in labels_for(reg, work_labels_by_session) {
             if seen_labels.insert(label.clone()) {
-                unique_labels.push(label.clone());
+                all_labels.push(label.clone());
             }
         }
     }
-
-    let mut issues = Vec::new();
-    let mut seen_issues = HashSet::new();
-    for label in &unique_labels {
-        match listing
-            .list_issues_by_label(token, &repo.owner, &repo.name, label)
-            .await
-        {
-            Ok(list) => {
-                for issue in list {
-                    if seen_issues.insert(issue.number) {
-                        issues.push(issue.metadata());
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    owner = %repo.owner,
-                    name = %repo.name,
-                    work_label = %label,
-                    error = %error,
-                    "work-ack: listing open work issues failed; will retry next reconcile"
-                );
-            }
-        }
-    }
+    let issues: Vec<_> = snapshot
+        .issue_metadata_for_labels(&all_labels)
+        .into_iter()
+        .filter(|issue| seen_issues.insert(issue.number))
+        .collect();
 
     // Unrouted is a repo-level decision: a sole assignee must match at least one
     // active creator watching at least one work label carried by the issue.
