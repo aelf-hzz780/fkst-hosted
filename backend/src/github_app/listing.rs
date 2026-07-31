@@ -16,6 +16,7 @@
 //! that reconciler is unit-testable against a fake, mirroring [`super::api::GithubApi`].
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
@@ -27,6 +28,10 @@ use crate::models::{GithubActor, RepoRef};
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 pub const MAX_OPEN_ISSUE_PAGES: usize = 10;
 pub const MAX_OPEN_WORK_ISSUES: usize = MAX_OPEN_ISSUE_PAGES * 100;
+pub const MAX_LABEL_ISSUE_PAGES: usize = 10;
+pub const MAX_LABEL_ISSUES: usize = 1_000;
+pub const MAX_LABEL_ISSUE_DECODED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LISTING_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A trimmed GitHub issue carrying only the fields the Model B reconciler needs
 /// (number, labels, state, assignees, author). GitHub's issues endpoint returns
@@ -132,6 +137,21 @@ struct RawIssue {
 }
 
 impl RawIssue {
+    fn decoded_weight(&self) -> usize {
+        self.title
+            .len()
+            .saturating_add(self.body.len())
+            .saturating_add(self.state.len())
+            .saturating_add(self.labels.iter().map(|label| label.name.len()).sum())
+            .saturating_add(
+                self.assignees
+                    .iter()
+                    .map(|assignee| assignee.login.len())
+                    .sum(),
+            )
+            .saturating_add(self.user.login.len())
+    }
+
     /// Map the wire shape to the trimmed summary: label objects → names,
     /// assignee objects → logins, author → `user_login`/`user_id`.
     fn into_summary(self) -> IssueSummary {
@@ -385,9 +405,10 @@ impl HttpGithubListing {
         // Read the next-page link BEFORE consuming the body (both borrow the
         // response; `.json()` takes it by value).
         let next = next_page_url(response.headers());
-        let page: T = response
-            .json()
+        let bytes = response_bytes_limited(response, MAX_LISTING_PAGE_BYTES)
             .await
+            .map_err(|e| GithubAppError::Http(format!("{resource} body: {e}")))?;
+        let page: T = serde_json::from_slice(&bytes)
             .map_err(|e| GithubAppError::Http(format!("{resource} body: {e}")))?;
         Ok((page, next))
     }
@@ -408,17 +429,39 @@ impl HttpGithubListing {
         }
         let mut query = Some(first_page_query);
         let mut out = Vec::new();
+        let mut pages = 0usize;
+        let mut decoded_bytes = 0usize;
         loop {
+            pages = pages.saturating_add(1);
+            if pages > MAX_LABEL_ISSUE_PAGES {
+                return Err(GithubAppError::Http(format!(
+                    "{resource} exceeded the maximum of {MAX_LABEL_ISSUE_PAGES} pages for label {label:?}"
+                )));
+            }
             let (page, next): (Vec<RawIssue>, _) = self
                 .get_page(&url, token, query.as_deref(), resource)
                 .await?;
-            out.extend(
-                page.into_iter()
-                    .filter(|raw| raw.pull_request.is_none())
-                    .map(RawIssue::into_summary),
-            );
+            for raw in page.into_iter().filter(|raw| raw.pull_request.is_none()) {
+                decoded_bytes = decoded_bytes.saturating_add(raw.decoded_weight());
+                if decoded_bytes > MAX_LABEL_ISSUE_DECODED_BYTES {
+                    return Err(GithubAppError::Http(format!(
+                        "{resource} exceeded the decoded byte cap of {MAX_LABEL_ISSUE_DECODED_BYTES} for label {label:?}"
+                    )));
+                }
+                if out.len() >= MAX_LABEL_ISSUES {
+                    return Err(GithubAppError::Http(format!(
+                        "{resource} exceeded the maximum of {MAX_LABEL_ISSUES} issues for label {label:?}"
+                    )));
+                }
+                out.push(raw.into_summary());
+            }
             match next {
                 Some(next_url) => {
+                    if pages >= MAX_LABEL_ISSUE_PAGES {
+                        return Err(GithubAppError::Http(format!(
+                            "{resource} exceeded the maximum of {MAX_LABEL_ISSUE_PAGES} pages for label {label:?}"
+                        )));
+                    }
                     url = next_url;
                     query = None;
                 }
@@ -493,6 +536,32 @@ impl HttpGithubListing {
             .await?;
         Ok(page.total_count)
     }
+}
+
+async fn response_bytes_limited(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if let Some(length) = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if length > max_bytes as u64 {
+            return Err("response exceeds configured byte cap");
+        }
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "response body read failed")?;
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("response exceeds configured byte cap");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[async_trait]

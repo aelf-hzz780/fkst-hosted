@@ -234,7 +234,7 @@ pub async fn execute(action: ReconcileAction, repo: &RepoRef, ctx: &ReconcileCtx
 /// effective work-label set — the reconciler rejects a label-less session upstream, so
 /// this is always non-empty here (the pod's comma-joined work label is built from it).
 async fn spawn_session(
-    reg: SessionRegistration,
+    mut reg: SessionRegistration,
     detected_work_labels: Vec<String>,
     ctx: &ReconcileCtx,
 ) {
@@ -267,6 +267,34 @@ async fn spawn_session(
     )
     .with_public_read_token(ctx.config.github_public_read_token.as_ref())
     .with_public_metadata_governor(ctx.public_metadata_governor.clone());
+    match resolve_runtime_package_refs(&reg, &mut contents_reader).await {
+        Ok(resolved) => {
+            reg.effective_packages = resolved;
+        }
+        Err(reachability::ReachabilityError::Unreachable(bad)) => {
+            tracing::info!(
+                session_id = %reg.session_id,
+                unreachable = bad.len(),
+                "reconcile spawn: package refs could not be resolved for runtime; flagging invalid, not spawning"
+            );
+            flag_invalid(
+                &ctx.github,
+                &owner_repo,
+                reg.trigger_issue,
+                &invalid_refs_comment(&bad),
+            )
+            .await;
+            return;
+        }
+        Err(reachability::ReachabilityError::Deferred(reason)) => {
+            tracing::warn!(
+                session_id = %reg.session_id,
+                reason = %reason,
+                "reconcile spawn: runtime package-ref resolution deferred; preserving current state"
+            );
+            return;
+        }
+    }
     if let Err(error) =
         reachability::check_reachable(&reg.effective_packages, &mut contents_reader).await
     {
@@ -342,6 +370,28 @@ async fn spawn_session(
             tracing::info!(session_id = %spec.session_id, "reconcile spawn: session pod already live (no-op)")
         }
         Err(_) => {}
+    }
+}
+
+async fn resolve_runtime_package_refs(
+    reg: &SessionRegistration,
+    contents_reader: &mut GitHubContentsReader<'_>,
+) -> Result<Vec<crate::goals::trigger_parse::PackageRef>, reachability::ReachabilityError> {
+    let mut resolved = Vec::with_capacity(reg.effective_packages.len());
+    let mut failures = Vec::new();
+    for package in &reg.effective_packages {
+        match contents_reader.resolve_runtime_package_ref(package).await {
+            Ok(package) => resolved.push(package),
+            Err(error) if error.is_deferred() => {
+                return Err(reachability::ReachabilityError::Deferred(error.to_string()));
+            }
+            Err(error) => failures.push((reachability::render_ref(package), error.to_string())),
+        }
+    }
+    if failures.is_empty() {
+        Ok(resolved)
+    } else {
+        Err(reachability::ReachabilityError::Unreachable(failures))
     }
 }
 

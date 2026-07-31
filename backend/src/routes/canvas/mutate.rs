@@ -238,7 +238,7 @@ async fn ensure_no_work_label_collision(
             continue;
         };
         let existing = spec.work_label.as_deref().map(str::trim).unwrap_or("");
-        if !existing.is_empty() && existing == requested_label {
+        if !existing.is_empty() && existing.eq_ignore_ascii_case(requested_label) {
             return Err(AppError::Conflict(format!(
                 "work label \"{requested_label}\" is already in use by the open session \
                  #{} on {owner}/{name}; close that session or choose a different work label",

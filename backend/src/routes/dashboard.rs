@@ -18,6 +18,7 @@
 //! [`crate::github_app::GithubAppTokens`]) at the call sites.
 
 use axum::http::{header, HeaderMap};
+use futures::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
@@ -29,6 +30,7 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const MAX_LABEL_ISSUE_PAGES: usize = 10;
 const MAX_LABEL_ISSUES: usize = 1_000;
 const MAX_LABEL_ISSUE_DECODED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DASHBOARD_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The `fkst-*` labels on a trigger issue (control-plane status markers).
 /// `pub(crate)`: the canvas sessions endpoint renders the same projection.
@@ -263,9 +265,10 @@ impl DashboardGithub {
             )));
         }
         let next = next_page_url(response.headers());
-        let page: T = response
-            .json()
+        let bytes = response_bytes_limited(response, MAX_DASHBOARD_PAGE_BYTES)
             .await
+            .map_err(|e| AppError::Unavailable(format!("github {resource} body: {e}")))?;
+        let page: T = serde_json::from_slice(&bytes)
             .map_err(|e| AppError::Upstream(format!("github {resource} body: {e}")))?;
         Ok((page, next))
     }
@@ -729,6 +732,32 @@ fn next_page_url(headers: &reqwest::header::HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+async fn response_bytes_limited(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if let Some(length) = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if length > max_bytes as u64 {
+            return Err("response exceeds configured byte cap");
+        }
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "response body read failed")?;
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("response exceeds configured byte cap");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Pull the non-empty bearer token out of the `Authorization` header, or 401.

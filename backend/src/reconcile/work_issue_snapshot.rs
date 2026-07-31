@@ -10,7 +10,9 @@ use secrecy::SecretString;
 
 use crate::access_policy::AccessPolicy;
 use crate::error::AppError;
-use crate::github_app::listing::{GithubListing, IssueMetadata, IssueSummary};
+use crate::github_app::listing::{
+    GithubListing, IssueMetadata, IssueSummary, MAX_LABEL_ISSUE_DECODED_BYTES, MAX_OPEN_WORK_ISSUES,
+};
 use crate::github_app::GithubAppError;
 use crate::models::RepoRef;
 use crate::reconcile::desired::SessionRegistration;
@@ -73,15 +75,32 @@ impl WorkIssueSnapshot {
         let mut seen_labels = HashSet::new();
         let mut seen_issues = HashSet::new();
         let mut issues = Vec::new();
+        let mut decoded_bytes = 0usize;
         for label in work_labels {
             if !seen_labels.insert(normalize_label(label)) {
                 continue;
+            }
+            if seen_labels.len() > MAX_UNIQUE_WORK_LABELS_PER_REPO_PASS {
+                return Err(AppError::Unavailable(format!(
+                    "work snapshot label fallback exceeded the maximum of {MAX_UNIQUE_WORK_LABELS_PER_REPO_PASS} unique labels"
+                )));
             }
             for issue in listing
                 .list_issues_by_label(token, &repo.owner, &repo.name, label)
                 .await?
             {
                 if seen_issues.insert(issue.number) {
+                    decoded_bytes = decoded_bytes.saturating_add(issue_weight(&issue));
+                    if decoded_bytes > MAX_LABEL_ISSUE_DECODED_BYTES {
+                        return Err(AppError::Unavailable(format!(
+                            "work snapshot label fallback exceeded the decoded byte cap of {MAX_LABEL_ISSUE_DECODED_BYTES}"
+                        )));
+                    }
+                    if issues.len() >= MAX_OPEN_WORK_ISSUES {
+                        return Err(AppError::Unavailable(format!(
+                            "work snapshot label fallback exceeded the maximum of {MAX_OPEN_WORK_ISSUES} issues"
+                        )));
+                    }
                     issues.push(issue);
                 }
             }
@@ -144,6 +163,17 @@ fn normalized_label_set<'a>(labels: impl Iterator<Item = &'a str>) -> HashSet<St
 
 fn normalize_label(label: &str) -> String {
     label.to_ascii_lowercase()
+}
+
+fn issue_weight(issue: &IssueSummary) -> usize {
+    issue
+        .title
+        .len()
+        .saturating_add(issue.body.len())
+        .saturating_add(issue.state.len())
+        .saturating_add(issue.labels.iter().map(String::len).sum())
+        .saturating_add(issue.assignees.iter().map(String::len).sum())
+        .saturating_add(issue.user_login.len())
 }
 
 #[cfg(test)]
@@ -262,6 +292,83 @@ mod tests {
         }
     }
 
+    struct OverflowFallbackListing;
+
+    #[async_trait]
+    impl GithubListing for OverflowFallbackListing {
+        async fn list_open_issues(
+            &self,
+            _token: &SecretString,
+            _owner: &str,
+            _repo: &str,
+        ) -> Result<Vec<IssueSummary>, GithubAppError> {
+            Err(GithubAppError::Http(
+                "list_open_issues exceeded the maximum of 10 pages".to_string(),
+            ))
+        }
+
+        async fn list_issues_by_label(
+            &self,
+            _token: &SecretString,
+            _owner: &str,
+            _repo: &str,
+            label: &str,
+        ) -> Result<Vec<IssueSummary>, GithubAppError> {
+            let count = if label == "overflow-a" {
+                MAX_OPEN_WORK_ISSUES
+            } else {
+                1
+            };
+            Ok((0..count)
+                .map(|idx| {
+                    issue(
+                        (idx + if label == "overflow-a" {
+                            1
+                        } else {
+                            MAX_OPEN_WORK_ISSUES + 1
+                        }) as i64,
+                        &[label],
+                        &["alice"],
+                        "alice",
+                    )
+                })
+                .collect())
+        }
+
+        async fn count_open_issues_with_label(
+            &self,
+            _token: &SecretString,
+            _owner: &str,
+            _repo: &str,
+            _label: &str,
+        ) -> Result<u64, GithubAppError> {
+            Ok(0)
+        }
+
+        async fn list_installations(
+            &self,
+            _app_jwt: &SecretString,
+        ) -> Result<Vec<crate::github_app::listing::InstallationSummary>, GithubAppError> {
+            Ok(Vec::new())
+        }
+
+        async fn list_installation_repos(
+            &self,
+            _token: &SecretString,
+        ) -> Result<Vec<RepoRef>, GithubAppError> {
+            Ok(Vec::new())
+        }
+
+        async fn list_repo_admins(
+            &self,
+            _token: &SecretString,
+            _owner: &str,
+            _repo: &str,
+        ) -> Result<Vec<GithubActor>, GithubAppError> {
+            Ok(Vec::new())
+        }
+    }
+
     #[test]
     fn snapshot_filters_labels_locally_without_search() {
         let snapshot = WorkIssueSnapshot::from_issues(vec![
@@ -288,5 +395,26 @@ mod tests {
             .expect("capacity errors fall back to label-scoped REST listing");
 
         assert_eq!(snapshot.issue_metadata_for_labels(&labels).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn label_fallback_enforces_aggregate_issue_cap() {
+        let listing = OverflowFallbackListing;
+        let repo = RepoRef {
+            owner: "acme".to_string(),
+            name: "site".to_string(),
+        };
+        let token = SecretString::from("ghs_test".to_string());
+        let labels = vec!["overflow-a".to_string(), "overflow-b".to_string()];
+
+        let err = WorkIssueSnapshot::fetch_for_labels(&listing, &token, &repo, &labels)
+            .await
+            .expect_err("aggregate fallback must reject issue fan-out");
+
+        assert!(
+            err.to_string()
+                .contains("work snapshot label fallback exceeded the maximum"),
+            "{err}"
+        );
     }
 }

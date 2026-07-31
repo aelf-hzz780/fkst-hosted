@@ -21,8 +21,11 @@ use crate::reconcile::work_authz::is_work_author_allowed_with_bot;
 use crate::reconcile::work_issue_snapshot::MAX_UNIQUE_WORK_LABELS_PER_REPO_PASS;
 use crate::reconcile::work_labels::{
     apply_work_label_namespace, resolve_work_label_sets, WorkLabelSets,
+    MAX_EFFECTIVE_WORK_LABELS_PER_SESSION,
 };
 use crate::routes::dashboard::{DashboardGithub, IssueWithMeta};
+
+const MAX_CANVAS_WORK_LABELS_PER_REQUEST: usize = MAX_EFFECTIVE_WORK_LABELS_PER_SESSION;
 
 /// The work projection for a repo's sessions: each session's issues plus the
 /// resolved applicable-label set the issues were fetched by (explicit
@@ -179,6 +182,7 @@ pub(super) async fn work_issues_by_session(
             ),
         }
     }
+    enforce_canvas_work_label_budget(&mut effective_regs, &mut labels_by_session);
 
     let repo_issues =
         canvas_work_issues_by_label(gh, token, owner, repo, &labels_by_session).await?;
@@ -214,6 +218,49 @@ pub(super) async fn work_issues_by_session(
         issues_by_session: projected,
         labels_by_session,
     })
+}
+
+fn enforce_canvas_work_label_budget(
+    regs: &mut Vec<SessionRegistration>,
+    labels_by_session: &mut HashMap<String, Vec<String>>,
+) {
+    let mut seen = HashSet::new();
+    let mut skipped = HashSet::new();
+    let mut ordered: Vec<&SessionRegistration> = regs.iter().collect();
+    ordered.sort_by_key(|reg| reg.trigger_issue);
+
+    for reg in ordered {
+        let labels = labels_by_session
+            .get(&reg.session_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let new_labels = labels
+            .iter()
+            .map(|label| label.to_ascii_lowercase())
+            .filter(|label| !seen.contains(label))
+            .count();
+        if seen.len().saturating_add(new_labels) > MAX_CANVAS_WORK_LABELS_PER_REQUEST {
+            skipped.insert(reg.session_id.clone());
+            tracing::debug!(
+                session_id = %reg.session_id,
+                trigger_issue = reg.trigger_issue,
+                max_unique_work_labels = MAX_CANVAS_WORK_LABELS_PER_REQUEST,
+                "canvas work projection: skipping later session to keep aggregate issue scan bounded"
+            );
+            continue;
+        }
+        for label in labels {
+            seen.insert(label.to_ascii_lowercase());
+        }
+    }
+
+    if skipped.is_empty() {
+        return;
+    }
+    regs.retain(|reg| !skipped.contains(&reg.session_id));
+    for session_id in skipped {
+        labels_by_session.remove(&session_id);
+    }
 }
 
 async fn canvas_work_issues_by_label(

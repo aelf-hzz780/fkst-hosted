@@ -519,9 +519,23 @@ async fn git_clone(
     token_file: &Path,
 ) -> Result<(), String> {
     if dest.join(".git").is_dir() {
-        validate_existing_clone(url, git_ref, dest).await?;
-        tracing::info!(dest = %dest.display(), "run-substrate: clone already present; reusing");
-        return Ok(());
+        match validate_existing_clone(url, git_ref, dest).await {
+            Ok(()) => {
+                tracing::info!(dest = %dest.display(), "run-substrate: clone already present; reusing");
+                return Ok(());
+            }
+            Err(error)
+                if git_ref.is_some_and(is_full_commit_sha)
+                    && existing_clone_origin_matches(url, dest).await =>
+            {
+                tracing::warn!(
+                    dest = %dest.display(),
+                    error = %error,
+                    "run-substrate: existing detached checkout incomplete; retrying fetch"
+                );
+            }
+            Err(error) => return Err(error),
+        }
     }
     if let Some(git_ref) = git_ref.filter(|value| is_full_commit_sha(value)) {
         return git_fetch_commit(url, git_ref, dest, git_entries, token_file).await;
@@ -567,26 +581,38 @@ async fn git_fetch_commit(
     git_entries: &[GitConfigEntry],
     token_file: &Path,
 ) -> Result<(), String> {
+    if !dest.join(".git").is_dir() {
+        for (args, current_dir, context) in [
+            (
+                vec![
+                    OsString::from("init"),
+                    OsString::from("--initial-branch=fkst-detached"),
+                    dest.as_os_str().to_owned(),
+                ],
+                None,
+                "init commit checkout",
+            ),
+            (
+                vec![
+                    OsString::from("remote"),
+                    OsString::from("add"),
+                    OsString::from("origin"),
+                    OsString::from(url),
+                ],
+                Some(dest),
+                "add commit checkout remote",
+            ),
+        ] {
+            run_git_with_auth(args, current_dir, git_entries, token_file, context).await?;
+        }
+    } else if !existing_clone_origin_matches(url, dest).await {
+        return Err(format!(
+            "existing checkout {} has an unexpected origin",
+            dest.display()
+        ));
+    }
+
     for (args, current_dir, context) in [
-        (
-            vec![
-                OsString::from("init"),
-                OsString::from("--initial-branch=fkst-detached"),
-                dest.as_os_str().to_owned(),
-            ],
-            None,
-            "init commit checkout",
-        ),
-        (
-            vec![
-                OsString::from("remote"),
-                OsString::from("add"),
-                OsString::from("origin"),
-                OsString::from(url),
-            ],
-            Some(dest),
-            "add commit checkout remote",
-        ),
         (
             vec![
                 OsString::from("fetch"),
@@ -696,8 +722,9 @@ async fn validate_existing_clone(
             dest.display()
         ));
     }
+    let normalized_ref = git_clone_ref_name(git_ref)?;
     if let Ok(branch) = git_output(dest, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await {
-        if branch.trim() == git_ref {
+        if branch.trim() == normalized_ref {
             return Ok(());
         }
     }
@@ -708,8 +735,8 @@ async fn validate_existing_clone(
         .await
         .map_err(|_| format!("existing checkout {} has no valid HEAD", dest.display()))?;
     for candidate in [
-        format!("refs/tags/{git_ref}^{{commit}}"),
-        format!("refs/remotes/origin/{git_ref}^{{commit}}"),
+        format!("refs/tags/{normalized_ref}^{{commit}}"),
+        format!("refs/remotes/origin/{normalized_ref}^{{commit}}"),
     ] {
         if let Ok(expected) = git_output(dest, &["rev-parse", &candidate]).await {
             if expected.trim() == head.trim() {
@@ -721,6 +748,12 @@ async fn validate_existing_clone(
         "existing checkout {} is not on the expected ref",
         dest.display()
     ))
+}
+
+async fn existing_clone_origin_matches(expected_url: &str, dest: &Path) -> bool {
+    git_output(dest, &["remote", "get-url", "origin"])
+        .await
+        .is_ok_and(|origin| origin.trim() == expected_url)
 }
 
 async fn git_output(dest: &Path, args: &[&str]) -> Result<String, ()> {
@@ -810,6 +843,7 @@ fn git_clone_args(url: &str, git_ref: Option<&str>, dest: &Path) -> Vec<OsString
         OsString::from("1"),
     ];
     if let Some(git_ref) = git_ref {
+        let git_ref = git_clone_ref_name(git_ref).unwrap_or_else(|_| git_ref.to_string());
         // --branch accepts a branch or tag. Arbitrary commit SHAs still require
         // init+fetch+checkout; hosted target refs are always branches.
         args.extend([
@@ -821,6 +855,25 @@ fn git_clone_args(url: &str, git_ref: Option<&str>, dest: &Path) -> Vec<OsString
     args.push(OsString::from(url));
     args.push(dest.as_os_str().to_owned());
     args
+}
+
+fn git_clone_ref_name(git_ref: &str) -> Result<String, String> {
+    if let Some(branch) = git_ref.strip_prefix("refs/heads/") {
+        if branch.is_empty() {
+            return Err("refs/heads/ requires a branch name".to_string());
+        }
+        return Ok(branch.to_string());
+    }
+    if let Some(tag) = git_ref.strip_prefix("refs/tags/") {
+        if tag.is_empty() {
+            return Err("refs/tags/ requires a tag name".to_string());
+        }
+        return Ok(tag.to_string());
+    }
+    if git_ref.starts_with("refs/") {
+        return Err("git ref namespace must be refs/heads/ or refs/tags/".to_string());
+    }
+    Ok(git_ref.to_string())
 }
 
 /// Insert-or-replace `key` in the ordered env vec.
@@ -1090,6 +1143,44 @@ mod tests {
         validate_existing_clone(&url, Some(&sha), &checkout)
             .await
             .expect("detached SHA checkout is reusable");
+    }
+
+    #[test]
+    fn prefixed_git_refs_render_cloneable_branch_or_tag_names() {
+        let dest = Path::new("/runtime/packages/pkg");
+        let branch_args = git_clone_args(
+            "https://github.com/acme/tools.git",
+            Some("refs/heads/main"),
+            dest,
+        );
+        assert!(
+            branch_args
+                .iter()
+                .any(|arg| arg.to_string_lossy() == "main"),
+            "{branch_args:?}"
+        );
+        assert!(
+            !branch_args
+                .iter()
+                .any(|arg| arg.to_string_lossy() == "refs/heads/main"),
+            "{branch_args:?}"
+        );
+
+        let tag_args = git_clone_args(
+            "https://github.com/acme/tools.git",
+            Some("refs/tags/v1.2.3"),
+            dest,
+        );
+        assert!(
+            tag_args.iter().any(|arg| arg.to_string_lossy() == "v1.2.3"),
+            "{tag_args:?}"
+        );
+        assert!(
+            !tag_args
+                .iter()
+                .any(|arg| arg.to_string_lossy() == "refs/tags/v1.2.3"),
+            "{tag_args:?}"
+        );
     }
 
     #[test]

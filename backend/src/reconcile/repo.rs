@@ -621,8 +621,9 @@ pub async fn reconcile_repo(
     });
     let work_issue_labels: Vec<String> = if has_work_issue_labels {
         let mut labels: Vec<String> = effective_work_labels_by_session
-            .values()
-            .flat_map(|labels| labels.iter().cloned())
+            .iter()
+            .filter(|(session_id, _)| regs.iter().any(|reg| &reg.session_id == *session_id))
+            .flat_map(|(_, labels)| labels.iter().cloned())
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
