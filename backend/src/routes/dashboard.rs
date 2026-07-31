@@ -23,7 +23,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
 use crate::error::AppError;
-use crate::github_app::listing::IssueSummary;
+use crate::github_app::listing::{IssueListingBudget, IssueSummary};
 use crate::models::RepoRef;
 
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -232,6 +232,22 @@ impl DashboardGithub {
         query: Option<&[(&str, &str)]>,
         resource: &str,
     ) -> Result<(T, Option<String>), AppError> {
+        let (bytes, next) = self
+            .get_page_bytes(url, auth, query, resource, MAX_DASHBOARD_PAGE_BYTES)
+            .await?;
+        let page: T = serde_json::from_slice(&bytes)
+            .map_err(|e| AppError::Upstream(format!("github {resource} body: {e}")))?;
+        Ok((page, next))
+    }
+
+    pub(crate) async fn get_page_bytes(
+        &self,
+        url: &str,
+        auth: &SecretString,
+        query: Option<&[(&str, &str)]>,
+        resource: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<String>), AppError> {
         let mut req = self
             .client
             .get(url)
@@ -265,12 +281,10 @@ impl DashboardGithub {
             )));
         }
         let next = next_page_url(response.headers());
-        let bytes = response_bytes_limited(response, MAX_DASHBOARD_PAGE_BYTES)
+        let bytes = response_bytes_limited(response, max_bytes)
             .await
             .map_err(|e| AppError::Unavailable(format!("github {resource} body: {e}")))?;
-        let page: T = serde_json::from_slice(&bytes)
-            .map_err(|e| AppError::Upstream(format!("github {resource} body: {e}")))?;
-        Ok((page, next))
+        Ok((bytes, next))
     }
 
     /// `GET /user/repos` (user token) — EVERY repo the user can access (private,
@@ -618,6 +632,18 @@ impl DashboardGithub {
         self.issues_by_label(token, owner, repo, label, "all").await
     }
 
+    pub(crate) async fn issues_by_label_all_with_budget(
+        &self,
+        token: &SecretString,
+        owner: &str,
+        repo: &str,
+        label: &str,
+        budget: &mut IssueListingBudget,
+    ) -> Result<Vec<IssueWithMeta>, AppError> {
+        self.issues_by_label_with_budget(token, owner, repo, label, "all", Some(budget))
+            .await
+    }
+
     /// `GET /repos/{owner}/{repo}/issues?labels=<label>&state=<state>` (any
     /// bearer token), following pagination; PRs are excluded. `state` is one of
     /// GitHub's `open`/`closed`/`all` — the canvas overview reads `open` only so
@@ -629,6 +655,19 @@ impl DashboardGithub {
         repo: &str,
         label: &str,
         state: &str,
+    ) -> Result<Vec<IssueWithMeta>, AppError> {
+        self.issues_by_label_with_budget(token, owner, repo, label, state, None)
+            .await
+    }
+
+    async fn issues_by_label_with_budget(
+        &self,
+        token: &SecretString,
+        owner: &str,
+        repo: &str,
+        label: &str,
+        state: &str,
+        mut budget: Option<&mut IssueListingBudget>,
     ) -> Result<Vec<IssueWithMeta>, AppError> {
         let mut url = format!("{}/repos/{owner}/{repo}/issues", self.api_base);
         let mut query: Option<Vec<(&str, &str)>> = Some(vec![
@@ -646,12 +685,34 @@ impl DashboardGithub {
                     "github issue listing exceeded the maximum of {MAX_LABEL_ISSUE_PAGES} pages for label {label:?}"
                 )));
             }
-            let (page, next): (Vec<RawIssue>, _) = self
-                .get_page(&url, token, query.as_deref(), "issues_by_label")
+            if let Some(budget) = budget.as_deref_mut() {
+                budget
+                    .reserve_request("issues_by_label")
+                    .map_err(AppError::from)?;
+                budget
+                    .reserve_page("issues_by_label")
+                    .map_err(AppError::from)?;
+            }
+            let (bytes, next) = self
+                .get_page_bytes(
+                    &url,
+                    token,
+                    query.as_deref(),
+                    "issues_by_label",
+                    MAX_DASHBOARD_PAGE_BYTES,
+                )
                 .await?;
+            if let Some(budget) = budget.as_deref_mut() {
+                budget
+                    .consume_raw_bytes("issues_by_label", bytes.len())
+                    .map_err(AppError::from)?;
+            }
+            let page: Vec<RawIssue> = serde_json::from_slice(&bytes)
+                .map_err(|e| AppError::Upstream(format!("github issues_by_label body: {e}")))?;
             for raw in page.into_iter().filter(|r| r.pull_request.is_none()) {
-                decoded_bytes = decoded_bytes
-                    .saturating_add(raw.title.len())
+                let raw_weight = raw
+                    .title
+                    .len()
                     .saturating_add(raw.body.len())
                     .saturating_add(raw.html_url.len())
                     .saturating_add(raw.state.len())
@@ -668,6 +729,7 @@ impl DashboardGithub {
                             .sum::<usize>(),
                     )
                     .saturating_add(raw.user.login.len());
+                decoded_bytes = decoded_bytes.saturating_add(raw_weight);
                 if decoded_bytes > MAX_LABEL_ISSUE_DECODED_BYTES {
                     return Err(AppError::Unavailable(format!(
                         "github issue listing exceeded the decoded byte cap of {MAX_LABEL_ISSUE_DECODED_BYTES} for label {label:?}"
@@ -677,6 +739,11 @@ impl DashboardGithub {
                     return Err(AppError::Unavailable(format!(
                         "github issue listing exceeded the maximum of {MAX_LABEL_ISSUES} issues for label {label:?}"
                     )));
+                }
+                if let Some(budget) = budget.as_deref_mut() {
+                    budget
+                        .consume_item("issues_by_label", raw_weight)
+                        .map_err(AppError::from)?;
                 }
                 out.push(IssueWithMeta {
                     summary: IssueSummary {

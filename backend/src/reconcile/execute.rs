@@ -500,11 +500,12 @@ async fn ensure_branch_topology(
 /// its process-local cache and restore a missing sentinel without replacing the
 /// deterministically identified runtime.
 async fn recover_credentials(
-    reg: SessionRegistration,
+    mut reg: SessionRegistration,
     detected_work_labels: Vec<String>,
     ctx: &ReconcileCtx,
 ) {
     let session_id = reg.session_id.clone();
+    let owner_repo = format!("{}/{}", reg.repo.owner, reg.repo.name);
     match ctx.backend.credential_recovery_needed(&session_id).await {
         Ok(false) => return,
         Ok(true) => {}
@@ -520,6 +521,47 @@ async fn recover_credentials(
     // A backend may report recovery needed and then discover the runtime vanished
     // at `ensure_session`. Apply the same branch precondition as the ordinary
     // spawn path before that race can recreate a runtime.
+    let recovery_token = match ctx.github.token_for_repo(&owner_repo, None).await {
+        Ok(token) => token,
+        Err(error) => {
+            tracing::warn!(
+                session_id = %session_id,
+                error = %error,
+                "reconcile credential recovery: package ref auth unavailable; retrying next reconcile"
+            );
+            return;
+        }
+    };
+    let mut contents_reader = GitHubContentsReader::new(
+        &ctx.http,
+        &ctx.config.github_api_base_url,
+        Some(&recovery_token),
+        Some((&reg.repo.owner, &reg.repo.name)),
+        Some(ctx.contents_cache.clone()),
+    )
+    .with_public_read_token(ctx.config.github_public_read_token.as_ref())
+    .with_public_metadata_governor(ctx.public_metadata_governor.clone());
+    match resolve_runtime_package_refs(&reg, &mut contents_reader).await {
+        Ok(resolved) => {
+            reg.effective_packages = resolved;
+        }
+        Err(reachability::ReachabilityError::Unreachable(bad)) => {
+            tracing::warn!(
+                session_id = %session_id,
+                unreachable = bad.len(),
+                "reconcile credential recovery: runtime package-ref resolution failed; retrying next reconcile"
+            );
+            return;
+        }
+        Err(reachability::ReachabilityError::Deferred(reason)) => {
+            tracing::warn!(
+                session_id = %session_id,
+                reason = %reason,
+                "reconcile credential recovery: runtime package-ref resolution deferred; retrying next reconcile"
+            );
+            return;
+        }
+    }
     let Some(branches) = ensure_branch_topology(&reg, ctx).await else {
         return;
     };

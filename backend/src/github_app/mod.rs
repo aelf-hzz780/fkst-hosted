@@ -154,6 +154,8 @@ pub enum GithubAppError {
     RefExists,
     #[error("blob exceeds the maximum previewable size")]
     BlobTooLarge,
+    #[error("github listing capacity exceeded: {0}")]
+    CapacityExceeded(String),
     #[error("github http error")]
     Http(String),
 }
@@ -191,6 +193,7 @@ impl std::fmt::Debug for GithubAppError {
             Self::InvalidRepoRef => write!(f, "InvalidRepoRef"),
             Self::RefExists => write!(f, "RefExists"),
             Self::BlobTooLarge => write!(f, "BlobTooLarge"),
+            Self::CapacityExceeded(_) => write!(f, "CapacityExceeded(<redacted>)"),
             // Redact the HTTP context from Debug as well: it may contain
             // response bodies with sensitive data.
             Self::Http(_) => write!(f, "Http(<redacted>)"),

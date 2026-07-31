@@ -1,4 +1,5 @@
 use super::*;
+use crate::github_app::listing::{IssueListingBudget, MAX_AGGREGATE_LABEL_REQUESTS};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -188,6 +189,50 @@ async fn issues_by_label_defaults_missing_meta_and_open_closed_at_to_none() {
     assert!(
         issues[0].html_url.is_empty(),
         "missing html_url must default, not fail the listing"
+    );
+}
+
+#[tokio::test]
+async fn issues_by_label_all_budget_is_shared_across_labels() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/site/issues"))
+        .and(query_param("state", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "number": 7, "title": "same issue", "body": "", "state": "open",
+                "labels": [{ "name": "fkst-run" }],
+                "user": { "login": "a", "id": 9 },
+                "assignees": [],
+                "html_url": "https://github.com/acme/site/issues/7",
+                "created_at": "2026-07-01T00:00:00Z",
+                "updated_at": "2026-07-01T00:00:00Z",
+                "closed_at": null
+            }
+        ])))
+        .expect(MAX_AGGREGATE_LABEL_REQUESTS as u64)
+        .mount(&server)
+        .await;
+
+    let gh = DashboardGithub::new(&server.uri()).unwrap();
+    let token = tok();
+    let mut budget = IssueListingBudget::aggregate_label_scan();
+    for idx in 0..MAX_AGGREGATE_LABEL_REQUESTS {
+        let label = format!("dup-{idx}");
+        gh.issues_by_label_all_with_budget(&token, "acme", "site", &label, &mut budget)
+            .await
+            .expect("within shared budget");
+    }
+
+    let err = gh
+        .issues_by_label_all_with_budget(&token, "acme", "site", "dup-overflow", &mut budget)
+        .await
+        .expect_err("shared budget must reject before the next GitHub call");
+
+    assert!(
+        err.to_string()
+            .contains("exceeded the aggregate request budget"),
+        "{err}"
     );
 }
 

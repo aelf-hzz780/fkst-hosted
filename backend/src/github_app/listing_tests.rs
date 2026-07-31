@@ -214,6 +214,46 @@ async fn list_issues_follows_link_pagination_across_two_pages() {
 }
 
 #[tokio::test]
+async fn list_issues_by_label_budget_is_shared_across_duplicate_heavy_labels() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/site/issues"))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "number": 7,
+                "title": "same issue",
+                "body": "",
+                "labels": [{ "name": "fkst-run" }],
+                "state": "open",
+                "assignees": [],
+                "user": { "login": "carol", "id": 4242 }
+            }
+        ])))
+        .expect(MAX_AGGREGATE_LABEL_REQUESTS as u64)
+        .mount(&server)
+        .await;
+
+    let listing = listing(&server.uri());
+    let token = tok();
+    let mut budget = IssueListingBudget::aggregate_label_scan();
+    for idx in 0..MAX_AGGREGATE_LABEL_REQUESTS {
+        let label = format!("dup-{idx}");
+        listing
+            .list_issues_by_label_with_budget(&token, "acme", "site", &label, &mut budget)
+            .await
+            .expect("within shared budget");
+    }
+
+    let err = listing
+        .list_issues_by_label_with_budget(&token, "acme", "site", "dup-overflow", &mut budget)
+        .await
+        .expect_err("shared request budget must reject before HTTP");
+
+    assert!(matches!(err, GithubAppError::CapacityExceeded(_)));
+}
+
+#[tokio::test]
 async fn list_issues_404_is_not_found() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

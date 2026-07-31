@@ -32,6 +32,9 @@ pub const MAX_LABEL_ISSUE_PAGES: usize = 10;
 pub const MAX_LABEL_ISSUES: usize = 1_000;
 pub const MAX_LABEL_ISSUE_DECODED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LISTING_PAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_AGGREGATE_LABEL_REQUESTS: usize = 64;
+pub const MAX_AGGREGATE_LABEL_PAGES: usize = 64;
+pub const MAX_AGGREGATE_LABEL_RAW_BYTES: usize = 16 * 1024 * 1024;
 
 /// A trimmed GitHub issue carrying only the fields the Model B reconciler needs
 /// (number, labels, state, assignees, author). GitHub's issues endpoint returns
@@ -80,6 +83,89 @@ impl IssueSummary {
             user_login: self.user_login.clone(),
             user_id: self.user_id,
         }
+    }
+
+    pub fn decoded_weight(&self) -> usize {
+        self.title
+            .len()
+            .saturating_add(self.body.len())
+            .saturating_add(self.state.len())
+            .saturating_add(self.labels.iter().map(String::len).sum())
+            .saturating_add(self.assignees.iter().map(String::len).sum())
+            .saturating_add(self.user_login.len())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IssueListingBudget {
+    requests_remaining: usize,
+    pages_remaining: usize,
+    items_remaining: usize,
+    raw_bytes_remaining: usize,
+    decoded_bytes_remaining: usize,
+}
+
+impl IssueListingBudget {
+    pub fn aggregate_label_scan() -> Self {
+        Self {
+            requests_remaining: MAX_AGGREGATE_LABEL_REQUESTS,
+            pages_remaining: MAX_AGGREGATE_LABEL_PAGES,
+            items_remaining: MAX_OPEN_WORK_ISSUES,
+            raw_bytes_remaining: MAX_AGGREGATE_LABEL_RAW_BYTES,
+            decoded_bytes_remaining: MAX_LABEL_ISSUE_DECODED_BYTES,
+        }
+    }
+
+    pub fn reserve_request(&mut self, resource: &str) -> Result<(), GithubAppError> {
+        if self.requests_remaining == 0 {
+            return Err(GithubAppError::CapacityExceeded(format!(
+                "{resource} exceeded the aggregate request budget"
+            )));
+        }
+        self.requests_remaining -= 1;
+        Ok(())
+    }
+
+    pub fn reserve_page(&mut self, resource: &str) -> Result<(), GithubAppError> {
+        if self.pages_remaining == 0 {
+            return Err(GithubAppError::CapacityExceeded(format!(
+                "{resource} exceeded the aggregate page budget"
+            )));
+        }
+        self.pages_remaining -= 1;
+        Ok(())
+    }
+
+    pub fn consume_raw_bytes(
+        &mut self,
+        resource: &str,
+        bytes: usize,
+    ) -> Result<(), GithubAppError> {
+        self.raw_bytes_remaining =
+            self.raw_bytes_remaining.checked_sub(bytes).ok_or_else(|| {
+                GithubAppError::CapacityExceeded(format!(
+                    "{resource} exceeded the aggregate raw byte budget"
+                ))
+            })?;
+        Ok(())
+    }
+
+    pub fn consume_item(&mut self, resource: &str, weight: usize) -> Result<(), GithubAppError> {
+        if self.items_remaining == 0 {
+            return Err(GithubAppError::CapacityExceeded(format!(
+                "{resource} exceeded the aggregate item budget"
+            )));
+        }
+        self.items_remaining -= 1;
+        self.decoded_bytes_remaining = self
+            .decoded_bytes_remaining
+            .checked_sub(weight)
+            .ok_or_else(|| {
+                GithubAppError::CapacityExceeded(format!(
+                    "{resource} exceeded the aggregate decoded byte budget"
+                ))
+            })?;
+        Ok(())
     }
 }
 
@@ -251,6 +337,23 @@ pub trait GithubListing: Send + Sync {
         label: &str,
     ) -> Result<Vec<IssueSummary>, GithubAppError>;
 
+    async fn list_issues_by_label_with_budget(
+        &self,
+        token: &SecretString,
+        owner: &str,
+        repo: &str,
+        label: &str,
+        budget: &mut IssueListingBudget,
+    ) -> Result<Vec<IssueSummary>, GithubAppError> {
+        budget.reserve_request("list_issues_by_label")?;
+        budget.reserve_page("list_issues_by_label")?;
+        let issues = self.list_issues_by_label(token, owner, repo, label).await?;
+        for issue in &issues {
+            budget.consume_item("list_issues_by_label", issue.decoded_weight())?;
+        }
+        Ok(issues)
+    }
+
     /// Count open issues carrying `label` via the Search API in ONE call
     /// (`GET /search/issues?...&per_page=1`, reading `total_count`; no
     /// pagination). The label is URL-encoded. Installation-token auth.
@@ -378,6 +481,22 @@ impl HttpGithubListing {
         query: Option<&[(&str, &str)]>,
         resource: &str,
     ) -> Result<(T, Option<String>), GithubAppError> {
+        let (bytes, next) = self
+            .get_page_bytes(url, auth, query, resource, MAX_LISTING_PAGE_BYTES)
+            .await?;
+        let page: T = serde_json::from_slice(&bytes)
+            .map_err(|e| GithubAppError::Http(format!("{resource} body: {e}")))?;
+        Ok((page, next))
+    }
+
+    async fn get_page_bytes(
+        &self,
+        url: &str,
+        auth: &SecretString,
+        query: Option<&[(&str, &str)]>,
+        resource: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<String>), GithubAppError> {
         let mut req = self
             .client
             .get(url)
@@ -405,12 +524,10 @@ impl HttpGithubListing {
         // Read the next-page link BEFORE consuming the body (both borrow the
         // response; `.json()` takes it by value).
         let next = next_page_url(response.headers());
-        let bytes = response_bytes_limited(response, MAX_LISTING_PAGE_BYTES)
+        let bytes = response_bytes_limited(response, max_bytes)
             .await
             .map_err(|e| GithubAppError::Http(format!("{resource} body: {e}")))?;
-        let page: T = serde_json::from_slice(&bytes)
-            .map_err(|e| GithubAppError::Http(format!("{resource} body: {e}")))?;
-        Ok((page, next))
+        Ok((bytes, next))
     }
 
     async fn list_issues_by_label_query(
@@ -420,8 +537,13 @@ impl HttpGithubListing {
         repo: &str,
         label: &str,
         assignee: Option<&str>,
-        resource: &str,
+        mut budget: Option<&mut IssueListingBudget>,
     ) -> Result<Vec<IssueSummary>, GithubAppError> {
+        let resource = if assignee.is_some() {
+            "list_issues_by_label_assignee"
+        } else {
+            "list_issues_by_label"
+        };
         let mut url = format!("{}/repos/{owner}/{repo}/issues", self.api_base);
         let mut first_page_query = vec![("labels", label), ("state", "open"), ("per_page", "100")];
         if let Some(assignee) = assignee {
@@ -438,11 +560,27 @@ impl HttpGithubListing {
                     "{resource} exceeded the maximum of {MAX_LABEL_ISSUE_PAGES} pages for label {label:?}"
                 )));
             }
-            let (page, next): (Vec<RawIssue>, _) = self
-                .get_page(&url, token, query.as_deref(), resource)
+            if let Some(budget) = budget.as_deref_mut() {
+                budget.reserve_request(resource)?;
+                budget.reserve_page(resource)?;
+            }
+            let (bytes, next) = self
+                .get_page_bytes(
+                    &url,
+                    token,
+                    query.as_deref(),
+                    resource,
+                    MAX_LISTING_PAGE_BYTES,
+                )
                 .await?;
+            if let Some(budget) = budget.as_deref_mut() {
+                budget.consume_raw_bytes(resource, bytes.len())?;
+            }
+            let page: Vec<RawIssue> = serde_json::from_slice(&bytes)
+                .map_err(|e| GithubAppError::Http(format!("{resource} body: {e}")))?;
             for raw in page.into_iter().filter(|raw| raw.pull_request.is_none()) {
-                decoded_bytes = decoded_bytes.saturating_add(raw.decoded_weight());
+                let raw_weight = raw.decoded_weight();
+                decoded_bytes = decoded_bytes.saturating_add(raw_weight);
                 if decoded_bytes > MAX_LABEL_ISSUE_DECODED_BYTES {
                     return Err(GithubAppError::Http(format!(
                         "{resource} exceeded the decoded byte cap of {MAX_LABEL_ISSUE_DECODED_BYTES} for label {label:?}"
@@ -452,6 +590,9 @@ impl HttpGithubListing {
                     return Err(GithubAppError::Http(format!(
                         "{resource} exceeded the maximum of {MAX_LABEL_ISSUES} issues for label {label:?}"
                     )));
+                }
+                if let Some(budget) = budget.as_deref_mut() {
+                    budget.consume_item(resource, raw_weight)?;
                 }
                 out.push(raw.into_summary());
             }
@@ -484,7 +625,7 @@ impl HttpGithubListing {
         loop {
             pages = pages.saturating_add(1);
             if pages > MAX_OPEN_ISSUE_PAGES {
-                return Err(GithubAppError::Http(format!(
+                return Err(GithubAppError::CapacityExceeded(format!(
                     "list_open_issues exceeded the maximum of {MAX_OPEN_ISSUE_PAGES} pages"
                 )));
             }
@@ -497,7 +638,7 @@ impl HttpGithubListing {
                     .map(RawIssue::into_summary),
             );
             if out.len() > MAX_OPEN_WORK_ISSUES {
-                return Err(GithubAppError::Http(format!(
+                return Err(GithubAppError::CapacityExceeded(format!(
                     "list_open_issues exceeded the maximum of {MAX_OPEN_WORK_ISSUES} issues"
                 )));
             }
@@ -582,7 +723,19 @@ impl GithubListing for HttpGithubListing {
         repo: &str,
         label: &str,
     ) -> Result<Vec<IssueSummary>, GithubAppError> {
-        self.list_issues_by_label_query(token, owner, repo, label, None, "list_issues_by_label")
+        self.list_issues_by_label_query(token, owner, repo, label, None, None)
+            .await
+    }
+
+    async fn list_issues_by_label_with_budget(
+        &self,
+        token: &SecretString,
+        owner: &str,
+        repo: &str,
+        label: &str,
+        budget: &mut IssueListingBudget,
+    ) -> Result<Vec<IssueSummary>, GithubAppError> {
+        self.list_issues_by_label_query(token, owner, repo, label, None, Some(budget))
             .await
     }
 
@@ -612,15 +765,8 @@ impl GithubListing for HttpGithubListing {
         label: &str,
         assignee: &str,
     ) -> Result<Vec<IssueSummary>, GithubAppError> {
-        self.list_issues_by_label_query(
-            token,
-            owner,
-            repo,
-            label,
-            Some(assignee),
-            "list_issues_by_label_assignee",
-        )
-        .await
+        self.list_issues_by_label_query(token, owner, repo, label, Some(assignee), None)
+            .await
     }
 
     async fn count_open_issues_with_label_assignee(

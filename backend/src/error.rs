@@ -139,6 +139,9 @@ impl From<crate::github_app::GithubAppError> for AppError {
             GithubAppError::BlobTooLarge => {
                 AppError::Unprocessable("file is too large to preview".to_string())
             }
+            GithubAppError::CapacityExceeded(detail) => {
+                AppError::Unavailable(format!("github listing capacity exceeded: {detail}"))
+            }
             GithubAppError::Http(context) => {
                 AppError::Internal(anyhow::anyhow!("github http error: {context}"))
             }

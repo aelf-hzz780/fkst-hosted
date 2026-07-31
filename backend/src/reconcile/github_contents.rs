@@ -33,7 +33,7 @@ const MAX_BODY_BYTES: usize = 128 * 1024;
 const MAX_CONTENTS_PATH_BYTES: usize = MAX_PACKAGE_PATH_BYTES + 64;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_CACHE_ENTRIES: usize = 4096;
-const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRY_BYTES: usize = MAX_BODY_BYTES;
 const CACHE_ENTRY_OVERHEAD_BYTES: usize = 512;
 const ERROR_CACHE_ENTRY_BYTES: usize = 256;
@@ -542,9 +542,10 @@ impl<'a> GitHubContentsReader<'a> {
     ///
     /// Out-of-scope public packages read through `FKST_GITHUB_PUBLIC_READ_TOKEN`
     /// are pinned to the same immutable commit SHA proof model used for contents
-    /// metadata. Scoped target-repo packages keep their authored ref, normalized
-    /// only from `refs/heads/*` / `refs/tags/*` into the branch/tag name accepted
-    /// by `git clone --branch`.
+    /// metadata. Scoped target-repo packages keep their authored branch/tag ref;
+    /// short SHA prefixes are expanded to full SHAs before the runtime sees them.
+    /// Explicit `refs/heads/*` / `refs/tags/*` refs stay typed here so a branch or
+    /// tag named like a 40-hex SHA cannot be misclassified as a commit checkout.
     pub async fn resolve_runtime_package_ref(
         &mut self,
         r: &PackageRef,
@@ -555,6 +556,14 @@ impl<'a> GitHubContentsReader<'a> {
             .as_ref()
             .is_some_and(|scope| scope.matches(&r.owner, &r.repo));
         let mut resolved = r.clone();
+        if scoped && is_hex_commit_prefix(&r.git_ref) {
+            if let Some(token) = self.token {
+                resolved.git_ref = self
+                    .resolve_public_commitish(r, &r.git_ref, Some(token))
+                    .await?;
+                return Ok(resolved);
+            }
+        }
         if !scoped {
             if let Some(public_read_token) = self.public_read_token {
                 self.ensure_public_repo_visible(r, public_read_token)
@@ -563,11 +572,10 @@ impl<'a> GitHubContentsReader<'a> {
                 return Ok(resolved);
             }
             if is_hex_commit_prefix(&r.git_ref) {
-                resolved.git_ref = self.resolve_public_commitish(r, &r.git_ref).await?;
+                resolved.git_ref = self.resolve_public_commitish(r, &r.git_ref, None).await?;
                 return Ok(resolved);
             }
         }
-        resolved.git_ref = runtime_clone_ref(&r.git_ref)?;
         Ok(resolved)
     }
 
@@ -612,45 +620,47 @@ impl<'a> GitHubContentsReader<'a> {
         let response = self
             .send_contents_request(&object_ref, path, accept, Some(token))
             .await?;
-        let status = response.status();
-        let (result, cacheable) = if status.is_success() {
-            match response_body(response).await {
-                Ok(body) => match self.ensure_public_repo_visible_fresh(r, token, false).await {
-                    Ok(post_proof) if post_proof.repository_id == pre_proof.repository_id => {
-                        match self.resolve_public_commit_fresh(r, token).await {
-                            Ok(post_commit_sha) if post_commit_sha == commit_sha => {
-                                (Ok(body), true)
-                            }
-                            Ok(_) => (
-                                Err(ContentsError::VerificationRace(
-                                    "github ref changed during public metadata read".to_string(),
-                                )),
-                                false,
-                            ),
-                            Err(error) => (Err(post_verification_error(error)), false),
-                        }
-                    }
-                    Ok(_) => (
-                        Err(ContentsError::VerificationRace(
-                            "github repository identity changed during public metadata read"
-                                .to_string(),
-                        )),
-                        false,
-                    ),
-                    Err(error) => (Err(post_verification_error(error)), false),
-                },
-                Err(error) => (Err(error), true),
-            }
+        let provisional = if response.status().is_success() {
+            response_body(response).await
         } else {
-            (
-                Err(classify_non_success_response(response, true).await),
-                true,
-            )
+            Err(classify_non_success_response(response, true).await)
+        };
+        let (result, cacheable) = match self
+            .verify_public_snapshot_after_read(r, token, &pre_proof, &commit_sha)
+            .await
+        {
+            Ok(()) => (provisional, true),
+            Err(error) => (Err(error), false),
         };
         if cacheable {
             self.put_cached(bucket, &object_ref, path, accept, result.clone());
         }
         result
+    }
+
+    async fn verify_public_snapshot_after_read(
+        &mut self,
+        r: &PackageRef,
+        token: &SecretString,
+        pre_proof: &PublicRepoProof,
+        commit_sha: &str,
+    ) -> Result<(), ContentsError> {
+        match self.ensure_public_repo_visible_fresh(r, token, false).await {
+            Ok(post_proof) if post_proof.repository_id == pre_proof.repository_id => {}
+            Ok(_) => {
+                return Err(ContentsError::VerificationRace(
+                    "github repository identity changed during public metadata read".to_string(),
+                ));
+            }
+            Err(error) => return Err(post_verification_error(error)),
+        }
+        match self.resolve_public_commit_fresh(r, token).await {
+            Ok(post_commit_sha) if post_commit_sha == commit_sha => Ok(()),
+            Ok(_) => Err(ContentsError::VerificationRace(
+                "github ref changed during public metadata read".to_string(),
+            )),
+            Err(error) => Err(post_verification_error(error)),
+        }
     }
 
     async fn ensure_public_repo_visible(
@@ -715,7 +725,8 @@ impl<'a> GitHubContentsReader<'a> {
         token: &SecretString,
     ) -> Result<String, ContentsError> {
         let resolved = if is_hex_commit_prefix(&r.git_ref) {
-            self.resolve_public_commitish(r, &r.git_ref).await
+            self.resolve_public_commitish(r, &r.git_ref, Some(token))
+                .await
         } else {
             match public_ref_lookup(&r.git_ref)? {
                 PublicRefLookup::Branch(branch) => {
@@ -782,9 +793,12 @@ impl<'a> GitHubContentsReader<'a> {
         &mut self,
         r: &PackageRef,
         commitish: &str,
+        token: Option<&SecretString>,
     ) -> Result<String, ContentsError> {
         self.reserve_public_metadata_request()?;
-        let response = self.send_commit_metadata_request(r, commitish).await?;
+        let response = self
+            .send_commit_metadata_request(r, commitish, token)
+            .await?;
         let status = response.status();
         if !status.is_success() {
             return Err(classify_non_success_response(response, false).await);
@@ -943,18 +957,21 @@ impl<'a> GitHubContentsReader<'a> {
         &self,
         r: &PackageRef,
         sha: &str,
+        token: Option<&SecretString>,
     ) -> Result<reqwest::Response, ContentsError> {
         let url = commit_url(&self.api_base, r, sha)?;
-        self.http
+        let mut request = self
+            .http
             .get(url)
             .header(ACCEPT, json_accept_header())
-            .header(USER_AGENT, USER_AGENT_VALUE)
-            .send()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "github commit metadata request transport error");
-                ContentsError::Transient("transport error".to_string())
-            })
+            .header(USER_AGENT, USER_AGENT_VALUE);
+        if let Some(token) = token {
+            request = request.bearer_auth(token.expose_secret());
+        }
+        request.send().await.map_err(|err| {
+            tracing::warn!(error = %err, "github commit metadata request transport error");
+            ContentsError::Transient("transport error".to_string())
+        })
     }
 
     fn reserve_public_metadata_request(&mut self) -> Result<(), ContentsError> {
@@ -1306,31 +1323,6 @@ fn public_ref_lookup(git_ref: &str) -> Result<PublicRefLookup, ContentsError> {
         ));
     }
     Ok(PublicRefLookup::BranchOrTag(git_ref.to_string()))
-}
-
-fn runtime_clone_ref(git_ref: &str) -> Result<String, ContentsError> {
-    if let Some(branch) = git_ref.strip_prefix("refs/heads/") {
-        if branch.is_empty() {
-            return Err(ContentsError::InvalidBody(
-                "github ref namespace refs/heads/ requires a branch name".to_string(),
-            ));
-        }
-        return Ok(branch.to_string());
-    }
-    if let Some(tag) = git_ref.strip_prefix("refs/tags/") {
-        if tag.is_empty() {
-            return Err(ContentsError::InvalidBody(
-                "github ref namespace refs/tags/ requires a tag name".to_string(),
-            ));
-        }
-        return Ok(tag.to_string());
-    }
-    if git_ref.starts_with("refs/") {
-        return Err(ContentsError::InvalidBody(
-            "github ref namespace must be refs/heads/ or refs/tags/".to_string(),
-        ));
-    }
-    Ok(git_ref.to_string())
 }
 
 fn is_hex_commit_prefix(value: &str) -> bool {
@@ -2432,6 +2424,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_read_non_success_contents_waits_for_post_proof_before_cache() {
+        let server = MockServer::start().await;
+        let cache = new_github_contents_cache();
+        let r = pkg("acme", "public-pkgs", "main", "packages/a/fkst.toml");
+        let c0 = commit_sha();
+        let c1 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 3003,
+                "visibility": "public"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let ref_calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs/git/ref/heads/main"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(SequentialGitRefResponder {
+                calls: ref_calls,
+                first: c0,
+                second: c1,
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .and(query_param("ref", c0))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut reader =
+            GitHubContentsReader::new(&client, &server.uri(), None, None, Some(cache.clone()))
+                .with_public_read_token(Some(&public));
+        let err = reader
+            .read_raw(&r, &r.path, raw_accept_header())
+            .await
+            .expect_err("non-success contents read must still converge after post-proof");
+        assert!(matches!(err, ContentsError::VerificationRace(_)));
+
+        let guard = cache.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            guard.entries.is_empty(),
+            "non-success contents result under an unstable ref must not be cached"
+        );
+    }
+
+    #[tokio::test]
     async fn public_read_post_repo_failure_is_deferred_and_does_not_cache_body() {
         let server = MockServer::start().await;
         let cache = new_github_contents_cache();
@@ -2641,7 +2692,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path(format!("/repos/acme/public-pkgs/commits/{short}")))
-            .and(|request: &Request| !request.headers.contains_key(AUTHORIZATION.as_str()))
+            .and(header("authorization", "Bearer github_public_read"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "sha": commit_sha()
             })))
@@ -2673,7 +2724,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_read_full_sha_requires_anonymous_commit_proof() {
+    async fn public_read_full_sha_requires_public_token_commit_proof() {
         let server = MockServer::start().await;
         let r = pkg("acme", "public-pkgs", commit_sha(), "packages/a/fkst.toml");
         Mock::given(method("GET"))
@@ -2691,9 +2742,21 @@ mod tests {
                 "/repos/acme/public-pkgs/commits/{}",
                 commit_sha()
             )))
-            .and(|request: &Request| !request.headers.contains_key(AUTHORIZATION.as_str()))
+            .and(header("authorization", "Bearer github_public_read"))
             .respond_with(ResponseTemplate::new(404))
             .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/acme/public-pkgs/commits/{}",
+                commit_sha()
+            )))
+            .and(|request: &Request| !request.headers.contains_key(AUTHORIZATION.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": commit_sha()
+            })))
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -2716,6 +2779,80 @@ mod tests {
             .await
             .expect_err("token-only SHA objects are not public metadata");
         assert_eq!(err, ContentsError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn scoped_short_sha_runtime_ref_resolves_with_scoped_token() {
+        let server = MockServer::start().await;
+        let short = &commit_sha()[..12];
+        let r = pkg("acme", "site", short, "packages/a");
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/acme/site/commits/{short}")))
+            .and(header("authorization", "Bearer ghs_contents_secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": commit_sha()
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/acme/site/commits/{short}")))
+            .and(|request: &Request| !request.headers.contains_key(AUTHORIZATION.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let token = tok();
+        let mut reader = GitHubContentsReader::new(
+            &client,
+            &server.uri(),
+            Some(&token),
+            Some(("acme", "site")),
+            None,
+        );
+
+        let resolved = reader
+            .resolve_runtime_package_ref(&r)
+            .await
+            .expect("scoped short SHA resolves before runtime");
+
+        assert_eq!(resolved.git_ref, commit_sha());
+    }
+
+    #[tokio::test]
+    async fn explicit_prefixed_hex_refs_keep_branch_or_tag_semantics_for_runtime() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("should-not-read"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let token = tok();
+        let mut reader = GitHubContentsReader::new(
+            &client,
+            &server.uri(),
+            Some(&token),
+            Some(("acme", "site")),
+            None,
+        );
+
+        for git_ref in [
+            format!("refs/heads/{}", commit_sha()),
+            format!("refs/tags/{}", commit_sha()),
+        ] {
+            let r = pkg("acme", "site", &git_ref, "packages/a");
+            let resolved = reader
+                .resolve_runtime_package_ref(&r)
+                .await
+                .expect("explicit ref namespace is runtime cloneable");
+            assert_eq!(resolved.git_ref, git_ref);
+        }
     }
 
     #[tokio::test]

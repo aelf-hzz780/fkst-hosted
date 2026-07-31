@@ -526,7 +526,7 @@ async fn git_clone(
             }
             Err(error)
                 if git_ref.is_some_and(is_full_commit_sha)
-                    && existing_clone_origin_matches(url, dest).await =>
+                    && existing_clone_origin_recoverable(url, dest).await =>
             {
                 tracing::warn!(
                     dest = %dest.display(),
@@ -605,11 +605,31 @@ async fn git_fetch_commit(
         ] {
             run_git_with_auth(args, current_dir, git_entries, token_file, context).await?;
         }
-    } else if !existing_clone_origin_matches(url, dest).await {
-        return Err(format!(
-            "existing checkout {} has an unexpected origin",
-            dest.display()
-        ));
+    } else {
+        match existing_clone_origin_state(url, dest).await {
+            ExistingOrigin::Matches => {}
+            ExistingOrigin::Missing => {
+                run_git_with_auth(
+                    vec![
+                        OsString::from("remote"),
+                        OsString::from("add"),
+                        OsString::from("origin"),
+                        OsString::from(url),
+                    ],
+                    Some(dest),
+                    git_entries,
+                    token_file,
+                    "add missing commit checkout remote",
+                )
+                .await?;
+            }
+            ExistingOrigin::Mismatch => {
+                return Err(format!(
+                    "existing checkout {} has an unexpected origin",
+                    dest.display()
+                ));
+            }
+        }
     }
 
     for (args, current_dir, context) in [
@@ -750,10 +770,26 @@ async fn validate_existing_clone(
     ))
 }
 
-async fn existing_clone_origin_matches(expected_url: &str, dest: &Path) -> bool {
-    git_output(dest, &["remote", "get-url", "origin"])
-        .await
-        .is_ok_and(|origin| origin.trim() == expected_url)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingOrigin {
+    Matches,
+    Missing,
+    Mismatch,
+}
+
+async fn existing_clone_origin_state(expected_url: &str, dest: &Path) -> ExistingOrigin {
+    match git_output(dest, &["remote", "get-url", "origin"]).await {
+        Ok(origin) if origin.trim() == expected_url => ExistingOrigin::Matches,
+        Ok(_) => ExistingOrigin::Mismatch,
+        Err(()) => ExistingOrigin::Missing,
+    }
+}
+
+async fn existing_clone_origin_recoverable(expected_url: &str, dest: &Path) -> bool {
+    matches!(
+        existing_clone_origin_state(expected_url, dest).await,
+        ExistingOrigin::Matches | ExistingOrigin::Missing
+    )
 }
 
 async fn git_output(dest: &Path, args: &[&str]) -> Result<String, ()> {
@@ -1143,6 +1179,45 @@ mod tests {
         validate_existing_clone(&url, Some(&sha), &checkout)
             .await
             .expect("detached SHA checkout is reusable");
+    }
+
+    #[tokio::test]
+    async fn commit_sha_checkout_recovers_init_only_git_dir_without_origin() {
+        let (source, sha) = init_repo_with_commit();
+        let runtime = tempfile::tempdir().expect("runtime");
+        let checkout = runtime.path().join("pkg");
+        let token_file = runtime.path().join("token");
+        std::fs::write(&token_file, "ghs_test").expect("token");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "fkst-detached"])
+            .arg(&checkout)
+            .status()
+            .expect("git init checkout");
+        assert!(status.success());
+        let url = source.path().to_string_lossy().to_string();
+
+        git_fetch_commit(&url, &sha, &checkout, &[], &token_file)
+            .await
+            .expect("init-only checkout is recoverable");
+        validate_existing_clone(&url, Some(&sha), &checkout)
+            .await
+            .expect("recovered checkout is reusable");
+    }
+
+    #[tokio::test]
+    async fn commit_sha_checkout_rejects_existing_wrong_origin() {
+        let (source, sha) = init_repo_with_commit();
+        let runtime = tempfile::tempdir().expect("runtime");
+        let checkout = init_checkout("https://github.com/acme/wrong.git", "fkst-detached");
+        let token_file = runtime.path().join("token");
+        std::fs::write(&token_file, "ghs_test").expect("token");
+        let url = source.path().to_string_lossy().to_string();
+
+        let err = git_fetch_commit(&url, &sha, checkout.path(), &[], &token_file)
+            .await
+            .expect_err("wrong-origin checkout must fail closed");
+
+        assert!(err.contains("unexpected origin"), "{err}");
     }
 
     #[test]
