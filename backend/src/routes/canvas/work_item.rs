@@ -27,7 +27,7 @@ use crate::goals::trigger_parse::{parse_trigger_issue_body, TriggerSpec};
 use crate::models::RepoRef;
 use crate::reconcile::desired::{config_hash, SessionDef, SessionRegistration};
 use crate::reconcile::effective_packages::resolve_effective_packages;
-use crate::reconcile::github_contents::GitHubContentsReader;
+use crate::reconcile::github_contents::{GitHubContentsReader, PublicMetadataNodeBudget};
 use crate::reconcile::work_authz::is_work_author_allowed;
 use crate::reconcile::work_labels::{
     apply_work_label_namespace, resolve_work_label_sets, WorkLabelSets,
@@ -329,6 +329,18 @@ pub(super) async fn create_work_item(
     .with_public_read_token(state.config.github_public_read_token.as_ref())
     .with_public_metadata_governor(state.public_metadata_governor.clone())
     .with_authenticated_read_cache(false);
+    let mut public_metadata_nodes = PublicMetadataNodeBudget::new(
+        &owner,
+        &name,
+        state.config.github_public_read_token.is_some(),
+    );
+    public_metadata_nodes
+        .seed(reg.def.manifest_refs.iter())
+        .map_err(|reason| {
+            AppError::Unavailable(format!(
+                "github public package metadata admission rejected before HTTP: {reason}"
+            ))
+        })?;
     let effective =
         resolve_effective_packages(&mut contents_reader, std::slice::from_ref(&reg)).await;
     if let Some(reason) = effective.deferred {
@@ -348,11 +360,23 @@ pub(super) async fn create_work_item(
         )));
     };
     reg.effective_packages = packages.clone();
+    public_metadata_nodes
+        .seed(reg.effective_packages.iter())
+        .map_err(|reason| {
+            AppError::Unavailable(format!(
+                "github public package metadata admission rejected before HTTP: {reason}"
+            ))
+        })?;
     let WorkLabelSets {
         mut by_session,
         demotions: work_label_demotions,
         deferred: work_label_deferred,
-    } = resolve_work_label_sets(&mut contents_reader, std::slice::from_ref(&reg)).await;
+    } = resolve_work_label_sets(
+        &mut contents_reader,
+        std::slice::from_ref(&reg),
+        Some(&mut public_metadata_nodes),
+    )
+    .await;
     if let Some(reason) = work_label_deferred {
         return Err(AppError::Unavailable(format!(
             "github package work-label metadata temporarily unavailable: {reason}"

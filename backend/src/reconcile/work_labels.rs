@@ -26,7 +26,9 @@ use crate::package_identity::{
     validate_event_dep_package_name, PackageRefId, MAX_WORK_LABEL_NODES,
 };
 use crate::reconcile::desired::SessionRegistration;
-use crate::reconcile::github_contents::{raw_accept_header, ContentsError, GitHubContentsReader};
+use crate::reconcile::github_contents::{
+    raw_accept_header, ContentsError, GitHubContentsReader, PublicMetadataNodeBudget,
+};
 
 /// GitHub's maximum label-name length, measured in Unicode scalar values.
 pub const GITHUB_LABEL_NAME_MAX_CHARS: usize = 50;
@@ -213,6 +215,7 @@ struct EventDeps {
 pub async fn resolve_work_labels(
     reader: &mut GitHubContentsReader<'_>,
     packages: &[PackageRef],
+    mut public_metadata_budget: Option<&mut PublicMetadataNodeBudget>,
 ) -> Result<BTreeSet<String>, WorkLabelDiscoveryError> {
     let mut labels: BTreeSet<String> = BTreeSet::new();
     // Visited/worklist keyed by (owner, repo, git_ref, path) so a diamond in the
@@ -229,6 +232,13 @@ pub async fn resolve_work_labels(
             return Err(WorkLabelDiscoveryError::Invalid(format!(
                 "work-label discovery touched more than {MAX_WORK_LABEL_NODES} package nodes"
             )));
+        }
+        if let Some(budget) = public_metadata_budget.as_deref_mut() {
+            budget.reserve(&node).map_err(|reason| {
+                WorkLabelDiscoveryError::Deferred(format!(
+                    "github public package metadata admission rejected before HTTP: {reason}"
+                ))
+            })?;
         }
         let manifest = match fetch_manifest(reader, &node).await {
             Ok(Some(manifest)) => manifest,
@@ -287,6 +297,7 @@ pub struct WorkLabelSets {
 pub async fn resolve_work_label_sets(
     reader: &mut GitHubContentsReader<'_>,
     regs: &[SessionRegistration],
+    mut public_metadata_budget: Option<&mut PublicMetadataNodeBudget>,
 ) -> WorkLabelSets {
     let mut discovered_cache: HashMap<String, Result<BTreeSet<String>, WorkLabelDiscoveryError>> =
         HashMap::new();
@@ -298,7 +309,12 @@ pub async fn resolve_work_label_sets(
         let discovered = match discovered_cache.get(&reg.config_hash) {
             Some(cached) => cached.clone(),
             None => {
-                let result = resolve_work_labels(reader, &reg.effective_packages).await;
+                let result = resolve_work_labels(
+                    reader,
+                    &reg.effective_packages,
+                    public_metadata_budget.as_deref_mut(),
+                )
+                .await;
                 discovered_cache.insert(reg.config_hash.clone(), result.clone());
                 result
             }

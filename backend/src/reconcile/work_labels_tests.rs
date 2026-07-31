@@ -15,7 +15,7 @@ use crate::goals::trigger_parse::PackageRef;
 use crate::models::RepoRef;
 use crate::package_identity::MAX_WORK_LABEL_NODES;
 use crate::reconcile::desired::{SessionDef, SessionRegistration};
-use crate::reconcile::github_contents::GitHubContentsReader;
+use crate::reconcile::github_contents::{GitHubContentsReader, PublicMetadataNodeBudget};
 
 fn pkg(owner: &str, repo: &str, git_ref: &str, path: &str) -> PackageRef {
     PackageRef {
@@ -83,7 +83,7 @@ async fn resolve(
         Some(("acme", "site")),
         None,
     );
-    resolve_work_labels(&mut reader, packages)
+    resolve_work_labels(&mut reader, packages, None)
         .await
         .expect("work labels resolve")
 }
@@ -282,7 +282,7 @@ async fn work_label_discovery_allows_exactly_the_node_limit() {
     let token = tok();
     let mut reader =
         GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
-    let labels = resolve_work_labels(&mut reader, &packages)
+    let labels = resolve_work_labels(&mut reader, &packages, None)
         .await
         .expect("exactly the node cap is valid");
 
@@ -300,7 +300,7 @@ async fn work_label_discovery_invalid_when_the_package_graph_exceeds_the_node_li
     let token = tok();
     let mut reader =
         GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
-    let err = resolve_work_labels(&mut reader, &packages)
+    let err = resolve_work_labels(&mut reader, &packages, None)
         .await
         .expect_err("over-limit package graph is invalid");
 
@@ -332,7 +332,7 @@ async fn malicious_event_dep_package_name_is_rejected_before_followup_http() {
     let token = tok();
     let mut reader =
         GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
-    let err = resolve_work_labels(&mut reader, &[pkg("o", "r", "main", "packages/root")])
+    let err = resolve_work_labels(&mut reader, &[pkg("o", "r", "main", "packages/root")], None)
         .await
         .expect_err("malicious event dependency is invalid");
 
@@ -355,7 +355,7 @@ async fn empty_event_dep_package_name_is_invalid() {
     let token = tok();
     let mut reader =
         GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
-    let err = resolve_work_labels(&mut reader, &[pkg("o", "r", "main", "packages/root")])
+    let err = resolve_work_labels(&mut reader, &[pkg("o", "r", "main", "packages/root")], None)
         .await
         .expect_err("empty event dependency is invalid");
 
@@ -399,7 +399,7 @@ async fn discovered_work_labels_over_the_session_cap_are_invalid() {
     let token = tok();
     let mut reader =
         GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
-    let err = resolve_work_labels(&mut reader, &[pkg("o", "r", "main", "packages/root")])
+    let err = resolve_work_labels(&mut reader, &[pkg("o", "r", "main", "packages/root")], None)
         .await
         .expect_err("over-cap work-label fan-out is invalid");
 
@@ -452,7 +452,7 @@ async fn explicit_label_plus_discovered_cap_violation_demotes_only_offender() {
     let token = tok();
     let mut reader =
         GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
-    let outcome = resolve_work_label_sets(&mut reader, &regs).await;
+    let outcome = resolve_work_label_sets(&mut reader, &regs, None).await;
 
     assert!(outcome.deferred.is_none());
     assert_eq!(outcome.demotions.len(), 1);
@@ -502,7 +502,7 @@ async fn work_label_set_demotion_does_not_block_healthy_sibling() {
     let token = tok();
     let mut reader =
         GitHubContentsReader::new(&client, &server.uri(), Some(&token), Some(("o", "r")), None);
-    let outcome = resolve_work_label_sets(&mut reader, &regs).await;
+    let outcome = resolve_work_label_sets(&mut reader, &regs, None).await;
 
     assert!(outcome.deferred.is_none());
     assert_eq!(outcome.demotions.len(), 1);

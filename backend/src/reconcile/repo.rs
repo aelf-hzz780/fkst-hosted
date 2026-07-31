@@ -30,8 +30,7 @@ use crate::reconcile::desired::{plan_repo, plan_trigger_authorization, SessionRe
 use crate::reconcile::effective_packages::EffectivePackages;
 use crate::reconcile::execute::{execute, ReconcileCtx};
 use crate::reconcile::github_contents::{
-    count_out_of_scope_metadata_refs, validate_public_metadata_repo_pass_budget,
-    GitHubContentsReader,
+    GitHubContentsReader, PublicMetadataNodeBudget,
 };
 use crate::reconcile::pending::{PendingWork, SnapshotPending};
 use crate::reconcile::registry::parse_registration;
@@ -345,12 +344,12 @@ pub async fn reconcile_repo(
         .iter()
         .flat_map(|reg| reg.def.manifest_refs.iter().cloned())
         .collect();
-    let manifest_public_metadata_nodes =
-        count_out_of_scope_metadata_refs(manifest_metadata_refs.iter(), &repo.owner, &repo.name);
-    validate_public_metadata_repo_pass_budget(
-        manifest_public_metadata_nodes,
+    let mut public_metadata_nodes = PublicMetadataNodeBudget::new(
+        &repo.owner,
+        &repo.name,
         ctx.config.github_public_read_token.is_some(),
-    )
+    );
+    public_metadata_nodes.seed(manifest_metadata_refs.iter())
     .map_err(|reason| {
         AppError::Unavailable(format!(
             "github public package metadata admission rejected before HTTP: {reason}"
@@ -414,17 +413,8 @@ pub async fn reconcile_repo(
         }
     }
 
-    let aggregate_public_metadata_nodes = count_out_of_scope_metadata_refs(
-        manifest_metadata_refs
-            .iter()
-            .chain(regs.iter().flat_map(|reg| reg.effective_packages.iter())),
-        &repo.owner,
-        &repo.name,
-    );
-    validate_public_metadata_repo_pass_budget(
-        aggregate_public_metadata_nodes,
-        ctx.config.github_public_read_token.is_some(),
-    )
+    public_metadata_nodes
+        .seed(regs.iter().flat_map(|reg| reg.effective_packages.iter()))
     .map_err(|reason| {
         AppError::Unavailable(format!(
             "github public package metadata admission rejected before HTTP: {reason}"
@@ -453,6 +443,7 @@ pub async fn reconcile_repo(
         .with_public_read_token(ctx.config.github_public_read_token.as_ref())
         .with_public_metadata_governor(ctx.public_metadata_governor.clone()),
         &regs,
+        Some(&mut public_metadata_nodes),
     )
     .await;
     if let Some(reason) = work_label_discovery_deferred {

@@ -14,8 +14,7 @@ use crate::github_app::listing::IssueListingBudget;
 use crate::reconcile::desired::SessionRegistration;
 use crate::reconcile::effective_packages::resolve_effective_packages;
 use crate::reconcile::github_contents::{
-    count_out_of_scope_metadata_refs, validate_public_metadata_repo_pass_budget,
-    GitHubContentsCache, GitHubContentsReader, PublicMetadataGovernor,
+    GitHubContentsCache, GitHubContentsReader, PublicMetadataGovernor, PublicMetadataNodeBudget,
 };
 use crate::reconcile::routing::{route_work_issue, WorkRouting};
 use crate::reconcile::work_authz::is_work_author_allowed_with_bot;
@@ -70,12 +69,9 @@ pub(super) async fn work_issues_by_session(
         .iter()
         .flat_map(|reg| reg.def.manifest_refs.iter().cloned())
         .collect();
-    let manifest_public_metadata_nodes =
-        count_out_of_scope_metadata_refs(manifest_metadata_refs.iter(), owner, repo);
-    validate_public_metadata_repo_pass_budget(
-        manifest_public_metadata_nodes,
-        metadata_reads.public_read_token.is_some(),
-    )
+    let mut public_metadata_nodes =
+        PublicMetadataNodeBudget::new(owner, repo, metadata_reads.public_read_token.is_some());
+    public_metadata_nodes.seed(manifest_metadata_refs.iter())
     .map_err(|reason| {
         AppError::Unavailable(format!(
             "github public package metadata admission rejected before HTTP: {reason}"
@@ -118,19 +114,8 @@ pub(super) async fn work_issues_by_session(
         resolved_regs.push(reg.clone());
     }
 
-    let aggregate_public_metadata_nodes = count_out_of_scope_metadata_refs(
-        manifest_metadata_refs.iter().chain(
-            resolved_regs
-                .iter()
-                .flat_map(|reg| reg.effective_packages.iter()),
-        ),
-        owner,
-        repo,
-    );
-    validate_public_metadata_repo_pass_budget(
-        aggregate_public_metadata_nodes,
-        metadata_reads.public_read_token.is_some(),
-    )
+    public_metadata_nodes
+        .seed(resolved_regs.iter().flat_map(|reg| reg.effective_packages.iter()))
     .map_err(|reason| {
         AppError::Unavailable(format!(
             "github public package metadata admission rejected before HTTP: {reason}"
@@ -141,7 +126,12 @@ pub(super) async fn work_issues_by_session(
         by_session: logical_labels_by_session,
         demotions: work_label_demotions,
         deferred: work_label_deferred,
-    } = resolve_work_label_sets(&mut contents_reader, &resolved_regs).await;
+    } = resolve_work_label_sets(
+        &mut contents_reader,
+        &resolved_regs,
+        Some(&mut public_metadata_nodes),
+    )
+    .await;
     if let Some(reason) = work_label_deferred {
         return Err(AppError::Unavailable(format!(
             "github package work-label metadata temporarily unavailable: {reason}"

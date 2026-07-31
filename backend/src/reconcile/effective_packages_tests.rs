@@ -553,7 +553,7 @@ async fn a_manifest_package_contributes_its_work_labels() {
         Some(("acme", "site")),
         None,
     );
-    let labels = resolve_work_labels(&mut reader, &effective)
+    let labels = resolve_work_labels(&mut reader, &effective, None)
         .await
         .expect("work labels resolve");
     assert!(

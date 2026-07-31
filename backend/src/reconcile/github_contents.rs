@@ -75,6 +75,50 @@ pub fn count_out_of_scope_metadata_refs<'a>(
         .len()
 }
 
+#[derive(Debug, Clone)]
+pub struct PublicMetadataNodeBudget {
+    owner: String,
+    repo: String,
+    public_read_token_configured: bool,
+    seen: BTreeSet<PackageRefId>,
+}
+
+impl PublicMetadataNodeBudget {
+    pub fn new(owner: &str, repo: &str, public_read_token_configured: bool) -> Self {
+        Self {
+            owner: owner.to_ascii_lowercase(),
+            repo: repo.to_ascii_lowercase(),
+            public_read_token_configured,
+            seen: BTreeSet::new(),
+        }
+    }
+
+    pub fn seed<'a>(
+        &mut self,
+        refs: impl IntoIterator<Item = &'a PackageRef>,
+    ) -> Result<(), String> {
+        for r in refs {
+            self.reserve(r)?;
+        }
+        Ok(())
+    }
+
+    pub fn reserve(&mut self, r: &PackageRef) -> Result<(), String> {
+        if !self.public_read_token_configured
+            || (r.owner.eq_ignore_ascii_case(&self.owner) && r.repo.eq_ignore_ascii_case(&self.repo))
+        {
+            return Ok(());
+        }
+        self.seen
+            .insert(PackageRefId::new(&r.owner, &r.repo, &r.git_ref, &r.path));
+        validate_public_metadata_repo_pass_budget(self.seen.len(), true)
+    }
+
+    pub fn used(&self) -> usize {
+        self.seen.len()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PublicMetadataGovernor(Arc<Mutex<PublicMetadataGovernorState>>);
 
