@@ -341,11 +341,12 @@ pub async fn reconcile_repo(
     // upsert; carries only public metadata (ids + the allow-list), never a token.
     record_log_contexts(ctx, &regs);
 
-    let manifest_public_metadata_nodes = count_out_of_scope_metadata_refs(
-        regs.iter().flat_map(|reg| reg.def.manifest_refs.iter()),
-        &repo.owner,
-        &repo.name,
-    );
+    let manifest_metadata_refs: Vec<_> = regs
+        .iter()
+        .flat_map(|reg| reg.def.manifest_refs.iter().cloned())
+        .collect();
+    let manifest_public_metadata_nodes =
+        count_out_of_scope_metadata_refs(manifest_metadata_refs.iter(), &repo.owner, &repo.name);
     validate_public_metadata_repo_pass_budget(
         manifest_public_metadata_nodes,
         ctx.config.github_public_read_token.is_some(),
@@ -413,13 +414,15 @@ pub async fn reconcile_repo(
         }
     }
 
-    let package_public_metadata_nodes = count_out_of_scope_metadata_refs(
-        regs.iter().flat_map(|reg| reg.effective_packages.iter()),
+    let aggregate_public_metadata_nodes = count_out_of_scope_metadata_refs(
+        manifest_metadata_refs
+            .iter()
+            .chain(regs.iter().flat_map(|reg| reg.effective_packages.iter())),
         &repo.owner,
         &repo.name,
     );
     validate_public_metadata_repo_pass_budget(
-        package_public_metadata_nodes,
+        aggregate_public_metadata_nodes,
         ctx.config.github_public_read_token.is_some(),
     )
     .map_err(|reason| {

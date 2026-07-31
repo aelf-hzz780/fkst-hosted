@@ -506,11 +506,11 @@ fn render_codex(
         .map_err(|error| format!("write codex config.toml: {error}"))
 }
 
-/// Shallow `git clone` of `url` into `dest`, authenticating via the credential
-/// helper wired through `GIT_CONFIG_*` (the token stays in the mounted file, never
-/// in argv or `.git/config`). `git_ref` (branch/tag) selects a `--single-branch`
-/// shallow checkout; `None` clones the default branch. An existing clone is reused
-/// (idempotent restart).
+/// Shallow checkout of `url` into `dest`, authenticating via the credential helper
+/// wired through `GIT_CONFIG_*` (the token stays in the mounted file, never in argv
+/// or `.git/config`). Unprefixed refs use `git clone --branch`; explicit
+/// `refs/heads/*` / `refs/tags/*` refs are fetched by exact refspec so a tag cannot
+/// accidentally resolve to a same-named branch.
 async fn git_clone(
     url: &str,
     git_ref: Option<&str>,
@@ -518,6 +518,11 @@ async fn git_clone(
     git_entries: &[GitConfigEntry],
     token_file: &Path,
 ) -> Result<(), String> {
+    if let Some(git_ref) = git_ref {
+        if let Some(exact_ref) = exact_git_ref(git_ref)? {
+            return git_fetch_exact_ref(url, &exact_ref, dest, git_entries, token_file).await;
+        }
+    }
     if dest.join(".git").is_dir() {
         match validate_existing_clone(url, git_ref, dest).await {
             Ok(()) => {
@@ -571,6 +576,163 @@ async fn git_clone(
         ));
     }
     tracing::info!(url = %url, dest = %dest.display(), "run-substrate: cloned");
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExactGitRef {
+    Branch(String),
+    Tag(String),
+}
+
+impl ExactGitRef {
+    fn name(&self) -> &str {
+        match self {
+            Self::Branch(name) | Self::Tag(name) => name,
+        }
+    }
+
+    fn fetch_refspec(&self) -> String {
+        match self {
+            Self::Branch(name) => format!("+refs/heads/{name}:refs/remotes/origin/{name}"),
+            Self::Tag(name) => format!("+refs/tags/{name}:refs/tags/{name}"),
+        }
+    }
+
+    fn checkout_args(&self) -> Vec<OsString> {
+        match self {
+            Self::Branch(name) => vec![
+                OsString::from("checkout"),
+                OsString::from("-B"),
+                OsString::from(name),
+                OsString::from(format!("refs/remotes/origin/{name}")),
+            ],
+            Self::Tag(name) => vec![
+                OsString::from("checkout"),
+                OsString::from("--detach"),
+                OsString::from(format!("refs/tags/{name}")),
+            ],
+        }
+    }
+
+    fn context(&self) -> &'static str {
+        match self {
+            Self::Branch(_) => "branch",
+            Self::Tag(_) => "tag",
+        }
+    }
+}
+
+fn exact_git_ref(git_ref: &str) -> Result<Option<ExactGitRef>, String> {
+    if let Some(branch) = git_ref.strip_prefix("refs/heads/") {
+        if branch.is_empty() {
+            return Err("refs/heads/ requires a branch name".to_string());
+        }
+        return Ok(Some(ExactGitRef::Branch(branch.to_string())));
+    }
+    if let Some(tag) = git_ref.strip_prefix("refs/tags/") {
+        if tag.is_empty() {
+            return Err("refs/tags/ requires a tag name".to_string());
+        }
+        return Ok(Some(ExactGitRef::Tag(tag.to_string())));
+    }
+    if git_ref.starts_with("refs/") {
+        return Err("git ref namespace must be refs/heads/ or refs/tags/".to_string());
+    }
+    Ok(None)
+}
+
+async fn ensure_git_repo_with_origin(
+    url: &str,
+    dest: &Path,
+    git_entries: &[GitConfigEntry],
+    token_file: &Path,
+    context: &str,
+) -> Result<(), String> {
+    if !dest.join(".git").is_dir() {
+        for (args, current_dir, step) in [
+            (
+                vec![
+                    OsString::from("init"),
+                    OsString::from("--initial-branch=fkst-detached"),
+                    dest.as_os_str().to_owned(),
+                ],
+                None,
+                format!("init {context} checkout"),
+            ),
+            (
+                vec![
+                    OsString::from("remote"),
+                    OsString::from("add"),
+                    OsString::from("origin"),
+                    OsString::from(url),
+                ],
+                Some(dest),
+                format!("add {context} checkout remote"),
+            ),
+        ] {
+            run_git_with_auth(args, current_dir, git_entries, token_file, &step).await?;
+        }
+        return Ok(());
+    }
+
+    match existing_clone_origin_state(url, dest).await {
+        ExistingOrigin::Matches => Ok(()),
+        ExistingOrigin::Missing => {
+            run_git_with_auth(
+                vec![
+                    OsString::from("remote"),
+                    OsString::from("add"),
+                    OsString::from("origin"),
+                    OsString::from(url),
+                ],
+                Some(dest),
+                git_entries,
+                token_file,
+                &format!("add missing {context} checkout remote"),
+            )
+            .await
+        }
+        ExistingOrigin::Mismatch => Err(format!(
+            "existing checkout {} has an unexpected origin",
+            dest.display()
+        )),
+    }
+}
+
+async fn git_fetch_exact_ref(
+    url: &str,
+    git_ref: &ExactGitRef,
+    dest: &Path,
+    git_entries: &[GitConfigEntry],
+    token_file: &Path,
+) -> Result<(), String> {
+    ensure_git_repo_with_origin(url, dest, git_entries, token_file, git_ref.context()).await?;
+    for (args, context) in [
+        (
+            vec![
+                OsString::from("fetch"),
+                OsString::from("--depth"),
+                OsString::from("1"),
+                OsString::from("origin"),
+                OsString::from(git_ref.fetch_refspec()),
+            ],
+            format!("fetch exact {} ref", git_ref.context()),
+        ),
+        (
+            git_ref.checkout_args(),
+            format!("checkout exact {} ref", git_ref.context()),
+        ),
+    ] {
+        run_git_with_auth(args, Some(dest), git_entries, token_file, &context).await?;
+    }
+    tracing::info!(
+        url = %url,
+        ref_kind = %git_ref.context(),
+        ref_name = %git_ref.name(),
+        dest = %dest.display(),
+        "run-substrate: fetched exact ref checkout"
+    );
     Ok(())
 }
 
@@ -742,6 +904,9 @@ async fn validate_existing_clone(
             dest.display()
         ));
     }
+    if let Some(exact_ref) = exact_git_ref(git_ref)? {
+        return validate_existing_exact_ref(&exact_ref, dest).await;
+    }
     let normalized_ref = git_clone_ref_name(git_ref)?;
     if let Ok(branch) = git_output(dest, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await {
         if branch.trim() == normalized_ref {
@@ -768,6 +933,56 @@ async fn validate_existing_clone(
         "existing checkout {} is not on the expected ref",
         dest.display()
     ))
+}
+
+async fn validate_existing_exact_ref(git_ref: &ExactGitRef, dest: &Path) -> Result<(), String> {
+    match git_ref {
+        ExactGitRef::Branch(name) => {
+            if let Ok(branch) =
+                git_output(dest, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await
+            {
+                if branch.trim() == name {
+                    return Ok(());
+                }
+            }
+            Err(format!(
+                "existing checkout {} is not on the expected branch ref",
+                dest.display()
+            ))
+        }
+        ExactGitRef::Tag(name) => {
+            if git_output(dest, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                .await
+                .is_ok()
+            {
+                return Err(format!(
+                    "existing checkout {} is on a branch, not the expected tag ref",
+                    dest.display()
+                ));
+            }
+            let head = git_output(dest, &["rev-parse", "HEAD^{commit}"])
+                .await
+                .map_err(|_| format!("existing checkout {} has no valid HEAD", dest.display()))?;
+            let tag = git_output(
+                dest,
+                &["rev-parse", &format!("refs/tags/{name}^{{commit}}")],
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "existing checkout {} has no matching tag ref",
+                    dest.display()
+                )
+            })?;
+            if head.trim() == tag.trim() {
+                return Ok(());
+            }
+            Err(format!(
+                "existing checkout {} is not on the expected tag ref",
+                dest.display()
+            ))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1100,6 +1315,96 @@ mod tests {
         (dir, sha)
     }
 
+    fn init_repo_with_same_named_branch_and_tag(name: &str) -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(dir.path())
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        std::fs::write(dir.path().join("README.md"), "branch\n").expect("write branch fixture");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["add", "README.md"])
+            .status()
+            .expect("git add branch");
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args([
+                "-c",
+                "user.name=fkst-test",
+                "-c",
+                "user.email=fkst-test@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "branch fixture",
+            ])
+            .status()
+            .expect("git commit branch");
+        assert!(status.success());
+        let branch_sha = git_rev_parse_sync(dir.path(), "HEAD");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["branch", name, &branch_sha])
+            .status()
+            .expect("git branch");
+        assert!(status.success());
+
+        std::fs::write(dir.path().join("README.md"), "tag\n").expect("write tag fixture");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["add", "README.md"])
+            .status()
+            .expect("git add tag");
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args([
+                "-c",
+                "user.name=fkst-test",
+                "-c",
+                "user.email=fkst-test@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "tag fixture",
+            ])
+            .status()
+            .expect("git commit tag");
+        assert!(status.success());
+        let tag_sha = git_rev_parse_sync(dir.path(), "HEAD");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["tag", name, &tag_sha])
+            .status()
+            .expect("git tag");
+        assert!(status.success());
+        (dir, branch_sha, tag_sha)
+    }
+
+    fn git_rev_parse_sync(repo: &Path, rev: &str) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", rev])
+            .output()
+            .expect("git rev-parse");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .expect("sha utf8")
+            .trim()
+            .to_string()
+    }
+
     #[test]
     fn clone_args_select_one_branch_when_present() {
         assert_eq!(
@@ -1218,6 +1523,54 @@ mod tests {
             .expect_err("wrong-origin checkout must fail closed");
 
         assert!(err.contains("unexpected origin"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn explicit_tag_checkout_does_not_pick_same_named_branch() {
+        let (source, _branch_sha, tag_sha) = init_repo_with_same_named_branch_and_tag("v1");
+        let runtime = tempfile::tempdir().expect("runtime");
+        let checkout = runtime.path().join("pkg");
+        let token_file = runtime.path().join("token");
+        std::fs::write(&token_file, "ghs_test").expect("token");
+        let url = source.path().to_string_lossy().to_string();
+
+        git_clone(&url, Some("refs/tags/v1"), &checkout, &[], &token_file)
+            .await
+            .expect("explicit tag checkout succeeds");
+
+        let head = git_output(&checkout, &["rev-parse", "HEAD"])
+            .await
+            .expect("head");
+        assert_eq!(head.trim(), tag_sha);
+        assert!(
+            git_output(&checkout, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                .await
+                .is_err(),
+            "tag checkout must be detached, not a same-named branch"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_branch_checkout_does_not_pick_same_named_tag() {
+        let (source, branch_sha, _tag_sha) = init_repo_with_same_named_branch_and_tag("v1");
+        let runtime = tempfile::tempdir().expect("runtime");
+        let checkout = runtime.path().join("pkg");
+        let token_file = runtime.path().join("token");
+        std::fs::write(&token_file, "ghs_test").expect("token");
+        let url = source.path().to_string_lossy().to_string();
+
+        git_clone(&url, Some("refs/heads/v1"), &checkout, &[], &token_file)
+            .await
+            .expect("explicit branch checkout succeeds");
+
+        let branch = git_output(&checkout, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .await
+            .expect("branch");
+        assert_eq!(branch.trim(), "v1");
+        let head = git_output(&checkout, &["rev-parse", "HEAD"])
+            .await
+            .expect("head");
+        assert_eq!(head.trim(), branch_sha);
     }
 
     #[test]

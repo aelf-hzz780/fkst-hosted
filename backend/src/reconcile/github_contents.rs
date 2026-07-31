@@ -559,7 +559,7 @@ impl<'a> GitHubContentsReader<'a> {
         if scoped && is_hex_commit_prefix(&r.git_ref) {
             if let Some(token) = self.token {
                 resolved.git_ref = self
-                    .resolve_public_commitish(r, &r.git_ref, Some(token))
+                    .resolve_public_commitish(r, &r.git_ref, Some(token), false)
                     .await?;
                 return Ok(resolved);
             }
@@ -572,7 +572,9 @@ impl<'a> GitHubContentsReader<'a> {
                 return Ok(resolved);
             }
             if is_hex_commit_prefix(&r.git_ref) {
-                resolved.git_ref = self.resolve_public_commitish(r, &r.git_ref, None).await?;
+                resolved.git_ref = self
+                    .resolve_public_commitish(r, &r.git_ref, None, true)
+                    .await?;
                 return Ok(resolved);
             }
         }
@@ -725,7 +727,7 @@ impl<'a> GitHubContentsReader<'a> {
         token: &SecretString,
     ) -> Result<String, ContentsError> {
         let resolved = if is_hex_commit_prefix(&r.git_ref) {
-            self.resolve_public_commitish(r, &r.git_ref, Some(token))
+            self.resolve_public_commitish(r, &r.git_ref, Some(token), true)
                 .await
         } else {
             match public_ref_lookup(&r.git_ref)? {
@@ -794,14 +796,17 @@ impl<'a> GitHubContentsReader<'a> {
         r: &PackageRef,
         commitish: &str,
         token: Option<&SecretString>,
+        charge_public_budget: bool,
     ) -> Result<String, ContentsError> {
-        self.reserve_public_metadata_request()?;
+        if charge_public_budget {
+            self.reserve_public_metadata_request()?;
+        }
         let response = self
             .send_commit_metadata_request(r, commitish, token)
             .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(classify_non_success_response(response, false).await);
+            return Err(classify_non_success_response(response, token.is_some()).await);
         }
         let body = response_body(response).await?;
         let parsed: GitCommitResponse = serde_json::from_str(&body).map_err(|_| {
@@ -1901,7 +1906,8 @@ mod tests {
             Some(&token),
             Some(("acme", "site")),
             None,
-        );
+        )
+        .with_public_metadata_request_budget(0);
         let err = reader
             .read_raw(&r, &r.path, raw_accept_header())
             .await
@@ -2824,6 +2830,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_read_token_commit_proof_auth_failure_is_deferred() {
+        let server = MockServer::start().await;
+        let r = pkg("acme", "public-pkgs", commit_sha(), "packages/a/fkst.toml");
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/public-pkgs"))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 4005,
+                "visibility": "public"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/acme/public-pkgs/commits/{}",
+                commit_sha()
+            )))
+            .and(header("authorization", "Bearer github_public_read"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/public-pkgs/contents/packages/a/fkst.toml",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string("should-not-read"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let public = SecretString::from("github_public_read".to_string());
+        let mut reader = GitHubContentsReader::new(&client, &server.uri(), None, None, None)
+            .with_public_read_token(Some(&public));
+        let err = reader
+            .read_raw(&r, &r.path, raw_accept_header())
+            .await
+            .expect_err("public-token auth failures are deployment/transient, not author invalid");
+
+        assert_eq!(err, ContentsError::AuthUnavailable);
+        assert!(err.is_deferred());
+    }
+
+    #[tokio::test]
     async fn explicit_prefixed_hex_refs_keep_branch_or_tag_semantics_for_runtime() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -3480,6 +3532,40 @@ mod tests {
         let public_nodes = count_out_of_scope_metadata_refs(refs.iter(), "acme", "site");
         assert_eq!(public_nodes, 0);
         assert!(validate_public_metadata_repo_pass_budget(public_nodes, true).is_ok());
+    }
+
+    #[test]
+    fn public_metadata_admission_counts_root_and_transitive_refs_together() {
+        let root_refs: Vec<_> = (0..MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS)
+            .map(|i| {
+                pkg(
+                    "acme",
+                    "public-manifests",
+                    "main",
+                    &format!("manifests/root-{i}.json"),
+                )
+            })
+            .collect();
+        let transitive_refs = [pkg(
+            "acme",
+            "public-pkgs",
+            "main",
+            "packages/transitive/fkst.toml",
+        )];
+
+        let root_nodes = count_out_of_scope_metadata_refs(root_refs.iter(), "acme", "site");
+        let transitive_nodes =
+            count_out_of_scope_metadata_refs(transitive_refs.iter(), "acme", "site");
+        assert!(validate_public_metadata_repo_pass_budget(root_nodes, true).is_ok());
+        assert!(validate_public_metadata_repo_pass_budget(transitive_nodes, true).is_ok());
+
+        let aggregate_nodes = count_out_of_scope_metadata_refs(
+            root_refs.iter().chain(transitive_refs.iter()),
+            "acme",
+            "site",
+        );
+        assert_eq!(aggregate_nodes, MAX_PUBLIC_METADATA_NODES_PER_REPO_PASS + 1);
+        assert!(validate_public_metadata_repo_pass_budget(aggregate_nodes, true).is_err());
     }
 
     #[test]

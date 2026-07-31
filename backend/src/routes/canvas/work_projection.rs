@@ -66,11 +66,12 @@ pub(super) async fn work_issues_by_session(
         access_policy,
         github_bot_login,
     } = context;
-    let manifest_public_metadata_nodes = count_out_of_scope_metadata_refs(
-        regs.iter().flat_map(|reg| reg.def.manifest_refs.iter()),
-        owner,
-        repo,
-    );
+    let manifest_metadata_refs: Vec<_> = regs
+        .iter()
+        .flat_map(|reg| reg.def.manifest_refs.iter().cloned())
+        .collect();
+    let manifest_public_metadata_nodes =
+        count_out_of_scope_metadata_refs(manifest_metadata_refs.iter(), owner, repo);
     validate_public_metadata_repo_pass_budget(
         manifest_public_metadata_nodes,
         metadata_reads.public_read_token.is_some(),
@@ -117,15 +118,17 @@ pub(super) async fn work_issues_by_session(
         resolved_regs.push(reg.clone());
     }
 
-    let package_public_metadata_nodes = count_out_of_scope_metadata_refs(
-        resolved_regs
-            .iter()
-            .flat_map(|reg| reg.effective_packages.iter()),
+    let aggregate_public_metadata_nodes = count_out_of_scope_metadata_refs(
+        manifest_metadata_refs.iter().chain(
+            resolved_regs
+                .iter()
+                .flat_map(|reg| reg.effective_packages.iter()),
+        ),
         owner,
         repo,
     );
     validate_public_metadata_repo_pass_budget(
-        package_public_metadata_nodes,
+        aggregate_public_metadata_nodes,
         metadata_reads.public_read_token.is_some(),
     )
     .map_err(|reason| {
